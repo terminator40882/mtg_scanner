@@ -47,7 +47,8 @@ export class Collection {
     return () => this.listeners.delete(fn);
   }
 
-  add(name, delta = 1, { record = true } = {}) {
+  // Ändert die Anzahl ohne Speichern; liefert die tatsächliche Änderung
+  applyDelta(name, delta) {
     const cur = this.counts.get(name) || { count: 0, lastAdded: 0 };
     // Manuelle Korrekturen während eines laufenden Ausbreiten-Scans: Basis darf
     // negativ werden, solange die Summe mit der Live-Ebene ≥ 0 bleibt
@@ -55,8 +56,32 @@ export class Collection {
     const count = Math.max(minBase, cur.count + delta);
     if (count === 0 && !this.layer.has(name)) this.counts.delete(name);
     else this.counts.set(name, { count, lastAdded: delta > 0 ? Date.now() : cur.lastAdded });
-    if (record && count !== cur.count) this.history.push({ name, delta: count - cur.count });
+    return count - cur.count;
+  }
+
+  add(name, delta = 1, { record = true } = {}) {
+    const d = this.applyDelta(name, delta);
+    if (record && d) this.history.push({ name, delta: d });
     this.save();
+  }
+
+  // Mehrere Änderungen auf einmal: einmal speichern, ein Rückgängig-Schritt.
+  // changes: [{name, delta}]. Liefert die tatsächlich ausgeführten Änderungen.
+  applyBatch(changes, label = null) {
+    const done = [];
+    for (const { name, delta } of changes) {
+      const d = this.applyDelta(name, delta);
+      if (d) done.push({ name, delta: d });
+    }
+    if (done.length === 1) this.history.push(done[0]);
+    else if (done.length > 1) this.history.push({ name: label || `${done.length} Einträge`, group: done });
+    if (done.length) this.save();
+    return done;
+  }
+
+  // Einträge komplett entfernen (ein Rückgängig-Schritt)
+  remove(names, label) {
+    return this.applyBatch(names.map((name) => ({ name, delta: -this.get(name) })), label);
   }
 
   set(name, count) {
@@ -73,14 +98,20 @@ export class Collection {
     else this.counts.delete(oldName);
     const target = this.counts.get(newName);
     this.counts.set(newName, { count: n + (target?.count || 0), lastAdded: Date.now() });
-    this.history = this.history.filter((h) => h.name !== oldName);
+    // Rückgängig-Schritte, die sich auf den alten Namen beziehen, verfallen
+    this.history = this.history
+      .map((h) => (h.group ? { ...h, group: h.group.filter((g) => g.name !== oldName) } : h))
+      .filter((h) => (h.group ? h.group.length > 0 : h.name !== oldName));
     this.save();
   }
 
+  // Letzten Schritt zurücknehmen. Liefert {name, delta} bzw. für
+  // Sammeländerungen {name: Beschreibung, group: [...]}
   undo() {
     const last = this.history.pop();
     if (!last) return null;
-    this.add(last.name, -last.delta, { record: false });
+    for (const { name, delta } of last.group || [last]) this.applyDelta(name, -delta);
+    this.save();
     return last;
   }
 

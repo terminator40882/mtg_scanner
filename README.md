@@ -11,6 +11,23 @@ Progressive Web App, die mit der Handykamera **Magic-the-Gathering-Karten am Nam
 
 In der **Liste** kannst du Anzahlen mit −/+ ändern, Namen antippen und korrigieren (mit Vorschlägen), Karten von Hand hinzufügen und alles kopieren oder teilen.
 
+### Mehrere Einträge auswählen
+
+Ausgewählte Einträge lassen sich gemeinsam löschen, um 1 erhöhen oder verringern, kopieren oder teilen. Löschen lässt sich über „Rückgängig“ im Hinweis zurücknehmen. Solange etwas ausgewählt ist, kopiert „Kopieren“ nur die Auswahl. Beim Verlassen der Liste wird die Auswahl aufgehoben.
+
+| | Handy | PC (Maus/Tastatur) |
+|---|---|---|
+| Auswahl starten | Eintrag lange drücken | Strg+Klick (Mac: ⌘+Klick) |
+| Einzelnen hinzufügen/entfernen | antippen | Strg+Klick |
+| Bereich auswählen | zweiten Eintrag lange drücken | Shift+Klick (ersetzt die Auswahl) |
+| Bereich hinzufügen | zweiten Eintrag lange drücken | Strg+Shift+Klick |
+| Nur diesen auswählen | – | Klick (bei laufender Auswahl) |
+| Alles / nichts | Kästchen oben rechts | Strg+A / Esc |
+| Mit Tastatur | – | ↑/↓, Pos1/Ende; mit Shift Bereich erweitern, mit Strg nur Fokus bewegen; Leertaste umschalten |
+| Aktionen | Leiste oben | Entf löschen, +/− Anzahl, Strg+C kopieren, F2 umbenennen |
+
+Ohne Auswahl öffnet Antippen eines Namens wie gewohnt die Korrektur. Am PC geht das bei laufender Auswahl per Doppelklick.
+
 ## Hardware-Beschleunigung
 
 Die App nutzt, was der Browser hergibt, und wählt automatisch das schnellste Backend, das bei einem Selbsttest korrekt rechnet:
@@ -48,8 +65,9 @@ src/
   sw.js                Service Worker (Offline + COOP/COEP)
   workers/ocr.worker.js  ONNX Runtime, Backend-Wahl, PP-OCR
   lib/                 testbare Logik (Matcher, OCR-Vor-/Nachverarbeitung,
-                       Titelauswahl, Ausbreiten-/Stapel-Zähler, Liste)
-  ui/                  Overlay, Liste
+                       Titelauswahl, Ausbreiten-/Stapel-Zähler, Liste,
+                       Mehrfachauswahl)
+  ui/                  Overlay, Liste (inkl. Mehrfachauswahl)
 public/workers/vision.worker.js   OpenCV: Tracking, Schärfe, Kartenumrisse
 scripts/               Build-Skripte (Kartennamen, Modelle, Vendor-Dateien)
 tests/                 Vitest-Tests + E2E mit Fake-Kamera
@@ -76,6 +94,7 @@ python tests/e2e/make_videos.py tests/e2e/.cache   # erzeugt Testvideos aus Scry
 npm run build
 node tests/e2e/run.mjs stack tests/e2e/.cache
 node tests/e2e/run.mjs spread tests/e2e/.cache
+node tests/e2e/run.mjs list                        # Bedienung der Liste (ohne Video)
 ```
 
 Der Test läuft headless auf der CPU (`BACKEND=webgpu` erzwingt WebGPU, falls vorhanden). Mit `TRACE=trace.log` werden die Debug-Ausgaben (Lesungen, Bewegungsmaße) in eine Datei geschrieben.

@@ -26,7 +26,6 @@
 
         <div id="status-chip" class="chip" aria-live="polite">Lade …</div>
         <div id="hint" class="hint hidden" aria-live="polite"></div>
-        <div id="toast" class="toast hidden" aria-live="assertive"></div>
 
         <div class="side-controls">
           <button id="btn-torch" class="icon-btn hidden" aria-label="Taschenlampe" aria-pressed="false">🔦</button>
@@ -62,18 +61,27 @@
       <section id="list" class="view" aria-label="Kartenliste">
         <header class="list-header">
           <button id="btn-back" class="icon-btn" aria-label="Zurück zum Scanner">←</button>
-          <div>
+          <div class="grow">
             <h2>Kartenliste</h2>
             <div id="list-summary" class="small">0 Karten</div>
           </div>
+          <button id="btn-select-all" class="check-all" role="checkbox" aria-checked="false" aria-label="Alle auswählen" title="Alle auswählen (Strg+A)"></button>
         </header>
-        <div class="add-row">
+        <div id="sel-bar" class="sel-bar hidden" role="toolbar" aria-label="Auswahl">
+          <button id="sel-clear" class="icon-btn" aria-label="Auswahl aufheben" title="Auswahl aufheben (Esc)">✕</button>
+          <span id="sel-count" class="sel-count" aria-live="polite"><b>0 ausgewählt</b><small>0 Karten</small></span>
+          <button id="sel-minus" class="btn ghost compact" aria-label="Anzahl der Auswahl −1" title="Anzahl −1 (−)">−1</button>
+          <button id="sel-plus" class="btn ghost compact" aria-label="Anzahl der Auswahl +1" title="Anzahl +1 (+)">+1</button>
+          <button id="sel-delete" class="btn danger compact" title="Löschen (Entf)">Löschen</button>
+        </div>
+        <div id="add-row" class="add-row">
           <input id="add-input" type="search" placeholder="Karte manuell hinzufügen …" autocomplete="off" list="add-suggestions" />
           <datalist id="add-suggestions"></datalist>
           <button id="btn-add" class="btn ghost">+</button>
         </div>
-        <ul id="entries" class="entries"></ul>
+        <ul id="entries" class="entries" role="listbox" aria-multiselectable="true" aria-label="Karten" tabindex="0"></ul>
         <p id="list-empty" class="empty">Noch keine Karten gescannt.</p>
+        <p id="sel-hint" class="small sel-hint">Lange drücken zum Auswählen · am PC Strg/Shift + Klick</p>
         <details class="preview">
           <summary>Vorschau (Moxfield-Format)</summary>
           <pre id="export-preview"></pre>
@@ -122,6 +130,7 @@
           <div class="dialog-actions"><button class="btn primary" value="close">Schließen</button></div>
         </form>
       </dialog>
+      <div id="toast" class="toast hidden" aria-live="assertive"></div>
     </main>
     <script type="module" src="/src/main.js"></script>
   </body>

@@ -47,12 +47,23 @@ async function setupServiceWorker() {
 
 // ---------- UI-Helfer ----------
 let toastTimer = null;
-function toast(text, ms = 1600) {
+// toast(text, ms) oder toast(text, {ms, action: {label, run}})
+function toast(text, opts = {}) {
+  if (typeof opts === 'number') opts = { ms: opts };
   const el = $('toast');
-  el.textContent = text;
+  el.replaceChildren(document.createTextNode(text));
+  if (opts.action) {
+    const b = document.createElement('button');
+    b.textContent = opts.action.label;
+    b.addEventListener('click', () => {
+      el.classList.add('hidden');
+      opts.action.run();
+    });
+    el.append(b);
+  }
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), opts.ms ?? (opts.action ? 5000 : 1600));
 }
 
 let audioCtx = null;
@@ -82,6 +93,8 @@ function feedback(name, kind) {
 function showView(name) {
   $('scanner').classList.toggle('active', name === 'scanner');
   $('list').classList.toggle('active', name === 'list');
+  // Eine vergessene Auswahl soll später nicht nur einen Teil kopieren
+  if (name !== 'list') listView?.sel.clear();
 }
 
 // ---------- App ----------
@@ -90,7 +103,7 @@ const video = $('video');
 const overlay = new Overlay($('overlay'), video);
 const camera = new Camera(video);
 let matcher = null;
-const listView = new ListView({ collection, getMatcher: () => matcher, toast });
+const listView = new ListView({ collection, getMatcher: () => matcher, toast, isVisible: () => $('list').classList.contains('active') });
 
 const scanner = new Scanner({
   video,
