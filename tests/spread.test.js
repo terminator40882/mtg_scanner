@@ -38,11 +38,16 @@ function expected(cards) {
 }
 
 // Kamerafahrt simulieren. path: Liste von Posen; lossAt: Frames ohne Tracking
-function simulate(cards, path, { seed = 1, detectProb = 0.7, drift = 0, lossAt = [], posNoise = 1 } = {}) {
+//  drift:   zufälliger Fehler je Frame (unabhängig)
+//  walk:    Zufallsdrift wie beim echten Tracking (Verschiebung, Drehung, Maßstab)
+//  jumpAt/jump: einmaliger Tracking-Fehler (Verschiebung in Bildpixeln)
+//  ocrEvery/latency: OCR nur jedes n-te Bild, Ergebnis kommt `latency` Bilder später an
+function simulate(cards, path, { seed = 1, detectProb = 0.7, drift = 0, lossAt = [], posNoise = 1, walk = 0, jumpAt = -1, jump = [0, 0], ocrEvery = 1, latency = 0 } = {}) {
   const r = rng(seed);
   const sc = new SpreadCounter();
   let prevPose = null;
   let prevId = null;
+  const pending = [];
   path.forEach((P, id) => {
     if (prevPose === null || lossAt.includes(id)) {
       sc.onTrack({ id, reset: true });
@@ -53,38 +58,50 @@ function simulate(cards, path, { seed = 1, detectProb = 0.7, drift = 0, lossAt =
         const e = [1 + (r() - 0.5) * drift * 0.01, (r() - 0.5) * drift * 0.01, (r() - 0.5) * drift, (r() - 0.5) * drift * 0.01, 1 + (r() - 0.5) * drift * 0.01, (r() - 0.5) * drift, 0, 0, 1];
         H = matMul(e, H);
       }
+      if (walk) {
+        const g = () => (r() + r() + r() - 1.5) * 2;
+        const a = g() * 0.0006 * walk, s = 1 + g() * 0.0006 * walk;
+        H = matMul([s * Math.cos(a), -s * Math.sin(a), g() * 0.5 * walk, s * Math.sin(a), s * Math.cos(a), g() * 0.5 * walk + 0.08 * walk, 0, 0, 1], H);
+      }
+      if (id === jumpAt) H = matMul([1, 0, jump[0], 0, 1, jump[1], 0, 0, 1], H);
       sc.onTrack({ id, refId: prevId, H });
     }
-    const scale = Math.hypot(P[0], P[3]);
-    const angle = Math.atan2(P[3], P[0]);
-    const dets = [];
-    for (const c of cards) {
-      // Titel sitzt oben auf der Karte
-      const [fx, fy] = applyH(P, c.x, c.y - CARD_W * 0.6);
-      if (fx < 30 || fx > VIEW_W - 30 || fy < 10 || fy > VIEW_H - 10) continue;
-      if (r() > detectProb) continue;
-      dets.push({
-        name: c.name,
-        alias: c.name,
-        score: 1,
-        conf: 0.96,
-        rect: { cx: fx + (r() - 0.5) * posNoise * 2, cy: fy + (r() - 0.5) * posNoise * 2, w: 60 * scale, h: TITLE_H * scale, angle },
-      });
-    }
-    sc.onDetections(id, dets);
     prevPose = P;
     prevId = id;
+    if (id % ocrEvery === 0) pending.push([id, detect(cards, P, r, { detectProb, posNoise })]);
+    while (pending.length && pending[0][0] <= id - latency) sc.onDetections(...pending.shift());
   });
   return sc;
 }
 
+// Titel-Erkennungen, wie sie die OCR für Pose P liefern würde
+function detect(cards, P, r, { detectProb, posNoise }) {
+  const scale = Math.hypot(P[0], P[3]);
+  const angle = Math.atan2(P[3], P[0]);
+  const dets = [];
+  for (const c of cards) {
+    // Titel sitzt oben auf der Karte
+    const [fx, fy] = applyH(P, c.x, c.y - CARD_W * 0.6);
+    if (fx < 30 || fx > VIEW_W - 30 || fy < 10 || fy > VIEW_H - 10) continue;
+    if (r() > detectProb) continue;
+    dets.push({
+      name: c.name,
+      alias: c.name,
+      score: 1,
+      conf: 0.96,
+      rect: { cx: fx + (r() - 0.5) * posNoise * 2, cy: fy + (r() - 0.5) * posNoise * 2, w: 60 * scale, h: TITLE_H * scale, angle },
+    });
+  }
+  return dets;
+}
+
 // Schlangenlinie über ein Raster
-function snake(cards, { step = 25, scale = 1.6, theta = 0.05 } = {}) {
+function snake(cards, { step = 25, scale = 1.6, theta = 0.05, rowStep = 70 } = {}) {
   const xs = cards.map((c) => c.x), ys = cards.map((c) => c.y);
   const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys) - 60, y1 = Math.max(...ys);
   const path = [];
   let dir = 1;
-  for (let y = y0; y <= y1 + 1; y += 70) {
+  for (let y = y0; y <= y1 + 1; y += rowStep) {
     const row = [];
     for (let x = x0; x <= x1 + 1; x += step) row.push(pose(x, y, theta, scale));
     if (dir < 0) row.reverse();
@@ -99,6 +116,13 @@ function hover(cards, frames = 24, scale = 1.3) {
   const cx = cards.reduce((s, c) => s + c.x, 0) / cards.length;
   const cy = cards.reduce((s, c) => s + c.y, 0) / cards.length - 40;
   return Array.from({ length: frames }, (_, i) => pose(cx + Math.sin(i / 3) * 25, cy + Math.cos(i / 4) * 15, 0.03 * Math.sin(i / 5), scale));
+}
+
+// Mehrfach hin und zurück
+function loops(path, n) {
+  const out = [];
+  for (let k = 0; k < n; k++) out.push(...(k % 2 ? path.slice().reverse() : path));
+  return out;
 }
 
 const NAMES = [
@@ -172,6 +196,75 @@ describe('SpreadCounter', () => {
         if (JSON.stringify(counts(sc)) === JSON.stringify(expected(c))) ok++;
       }
     expect(ok / total).toBeGreaterThanOrEqual(0.97);
+  });
+
+  // Wie am Handy: OCR-Ergebnis kommt einige Tracking-Bilder später an, und die
+  // Bildkette driftet. Die Korrektur muss für die folgenden Bilder erhalten bleiben.
+  it('langes Hin- und Herfahren mit OCR-Verzögerung und Drift: exakt, Overlay bleibt auf den Karten', () => {
+    const cards = grid(NAMES, 4);
+    const p = snake(cards, { step: 12 });
+    const path = loops(p, 6);
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const sc = simulate(cards, path, { seed, walk: 3, ocrEvery: 6, latency: 6 });
+      expect(counts(sc)).toEqual(expected(cards));
+      expect(sc.stats.corrections).toBeGreaterThan(0);
+      // Markierungen im letzten Bild liegen auf den echten Titeln
+      const last = path.length - 1;
+      const P = path[last];
+      const scale = Math.hypot(P[0], P[3]);
+      const vis = sc.visibleInstances(last).filter((v) => v.x > 0 && v.x < VIEW_W && v.y > 0 && v.y < VIEW_H);
+      expect(vis.length).toBeGreaterThan(0);
+      for (const v of vis) {
+        const err = Math.min(...cards.filter((c) => c.name === v.name).map((c) => {
+          const [fx, fy] = applyH(P, c.x, c.y - CARD_W * 0.6);
+          return Math.hypot(fx - v.x, fy - v.y);
+        }));
+        expect(err / (CARD_W * scale)).toBeLessThan(0.3);
+      }
+    }
+  });
+
+  it('Tracking-Sprung: bekannte Karten an falscher Stelle → neu ausrichten statt neu zählen', () => {
+    const cards = grid(NAMES, 4);
+    const path = loops(snake(cards, { step: 12 }), 3);
+    let ok = 0, relocalized = 0, merged = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      const sc = simulate(cards, path, { seed, ocrEvery: 6, latency: 6, jumpAt: 200, jump: [240, 0] });
+      if (JSON.stringify(counts(sc)) === JSON.stringify(expected(cards))) ok++;
+      relocalized += sc.stats.relocalized;
+      merged += sc.stats.merged;
+    }
+    expect(ok / 20).toBeGreaterThanOrEqual(0.8);
+    expect(relocalized).toBeGreaterThan(0);
+    expect(merged).toBeGreaterThan(0); // vor der Neuausrichtung angelegte Phantome wurden verschmolzen
+  });
+
+  it('gleich aussehende Reihen (Playsets in Spalten, Länder) werden nicht aufeinandergelegt', () => {
+    // nah gefilmt: immer nur eine Reihe im Bild
+    const playsets = grid(Array.from({ length: 12 }, (_, i) => ['Opt', 'Ponder', 'Brainstorm', 'Counterspell'][i % 4]), 4);
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const sc = simulate(playsets, loops(snake(playsets, { step: 12, scale: 2.4, rowStep: 60 }), 4), { seed, walk: 3, ocrEvery: 6, latency: 6 });
+      expect(counts(sc)).toEqual(expected(playsets));
+    }
+    const lands = grid(Array.from({ length: 12 }, (_, i) => ['Forest', 'Island', 'Mountain', 'Swamp'][i % 4]), 4, 1.1);
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const sc = simulate(lands, loops(snake(lands, { step: 12, scale: 2.4, rowStep: 50 }), 4), { seed, walk: 1, ocrEvery: 6, latency: 6 });
+      for (const [name, n] of Object.entries(expected(lands))) expect(sc.counts().get(name)).toBeGreaterThanOrEqual(n);
+    }
+  });
+
+  it('weiteres Exemplar eines bekannten Namens zählt erst nach zwei Lesungen', () => {
+    const sc = new SpreadCounter();
+    sc.onTrack({ id: 0, reset: true });
+    const det = (cx) => ({ name: 'Sol Ring', alias: 'Sol Ring', score: 1, conf: 0.99, rect: { cx, cy: 100, w: 60, h: TITLE_H, angle: 0 } });
+    sc.onDetections(0, [det(100)]);
+    expect(sc.counts().get('Sol Ring')).toBe(1); // erstes Exemplar sofort
+    sc.onTrack({ id: 1, refId: 0, H: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+    sc.onDetections(1, [det(400)]);
+    expect(sc.counts().get('Sol Ring')).toBe(1); // zweites noch nicht
+    sc.onTrack({ id: 2, refId: 1, H: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+    sc.onDetections(2, [det(100), det(400)]);
+    expect(sc.counts().get('Sol Ring')).toBe(2);
   });
 
   it('Overlay-Daten und Skip-Regionen', () => {

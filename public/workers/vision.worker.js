@@ -207,7 +207,15 @@ self.onmessage = async (e) => {
   const msg = e.data;
   try {
     if (msg.type === 'init') await init(msg.base, msg.version);
-    else if (msg.type === 'reset') resetRef();
+    else if (msg.type === 'reset') {
+      resetRef();
+      // full: auch das Vergleichsbild verwerfen (nach einer Pause)
+      if (msg.full) {
+        prevGray?.delete();
+        prevGray = null;
+        prevId = null;
+      }
+    }
     else if (msg.type === 'track' && ready) track(msg);
     else msg.bitmap?.close?.();
   } catch (err) {

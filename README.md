@@ -6,8 +6,10 @@ Progressive Web App, die mit der Handykamera **Magic-the-Gathering-Karten am Nam
 
 | Modus | Für | So zählt die App |
 |---|---|---|
-| **Ausbreiten** | Karten liegen auf dem Tisch, du fährst mit der Kamera darüber | Jede Karte bekommt über die Kamerabewegung eine Position auf dem Tisch. Dieselbe Karte in vielen Bildern zählt einmal. Zwei gleiche Karten an verschiedenen Stellen zählen zweimal. Grün markiert = gezählt, gelb = noch unsicher. |
+| **Ausbreiten** | Karten liegen auf dem Tisch, du fährst mit der Kamera darüber | Jede Karte bekommt über die Kamerabewegung eine Position auf dem Tisch. Dieselbe Karte in vielen Bildern zählt einmal. Zwei gleiche Karten an verschiedenen Stellen zählen zweimal. Die Karten sollen dabei liegen bleiben: Tauchen schon gezählte Karten an einer anderen Stelle auf, hat sich die Kameraposition verschätzt. Die App richtet sich dann an ihnen neu aus, statt sie neu zu zählen. Grün markiert = gezählt, gelb = noch unsicher. |
 | **Stapel** | Karten einzeln vom Stapel nehmen | Die Karte im Rahmen wird nach zwei übereinstimmenden Lesungen gezählt (Ton + Vibration). Dieselbe Karte zählt erst nach einem Kartenwechsel erneut. Dafür rechnet die App die Bewegung des Handys heraus und erkennt, wenn die oberste Karte weggezogen wird, auch wenn darunter eine identische liegt. So zählen zwei gleiche Karten hintereinander als 2, und eine liegen bleibende Karte zählt auch beim Wackeln nicht doppelt. |
+
+Solange die **Liste** oder die Einstellungen (⚙) offen sind, wird nicht gescannt. Nach 30 Sekunden im Menü gibt die App die Kamera frei und startet sie beim Zurückkehren neu. Ein angefangener Ausbreiten-Durchgang läuft danach einfach weiter.
 
 In der **Liste** kannst du Anzahlen mit −/+ ändern, Namen antippen und korrigieren (mit Vorschlägen), Karten von Hand hinzufügen und alles kopieren oder teilen.
 
@@ -114,6 +116,6 @@ Der Workflow läuft zusätzlich jede Woche, damit neue Karten-Sets in der Namens
 ## Hinweise
 
 - Die Erkennung hängt von Licht und Schärfe ab. Foils spiegeln stark, Licht von der Seite hilft.
-- Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein.
+- Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein. Kleine Abweichungen korrigiert sie laufend über bekannte Karten. Für eine große Neuausrichtung braucht sie mindestens drei eindeutige Karten im Bild (Name nur einmal vorhanden, keine Standardländer). Reihen aus gleichen Karten, etwa Playsets in Spalten oder Länder, werden so nicht versehentlich aufeinandergelegt.
 - Die Liste lässt sich immer von Hand korrigieren.
 - Kartendaten von Scryfall. Magic: The Gathering ist eine Marke von Wizards of the Coast. Diese App steht in keiner Verbindung zu Wizards of the Coast, Scryfall oder Moxfield.

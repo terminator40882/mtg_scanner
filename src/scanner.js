@@ -30,6 +30,10 @@ export class Scanner {
     this.resets = [];
     this.debug = false;
     this.info = {};
+    // Gründe, aus denen gerade nicht gescannt wird (z. B. Liste oder Einstellungen offen)
+    this.pauses = new Set();
+    // Kennung der aktuellen Bild-/Zeichenschleife: alte Rückrufe laufen ins Leere
+    this.loopGen = 0;
   }
 
   // ---------- Worker ----------
@@ -88,30 +92,73 @@ export class Scanner {
   start() {
     if (this.running) return;
     this.running = true;
-    this.schedule();
+    this.startLoops();
+  }
+
+  stop() {
+    this.running = false;
+    this.loopGen++;
+  }
+
+  get paused() {
+    return this.pauses.size > 0;
+  }
+
+  // Scannt gerade (gestartet und nicht angehalten)
+  get active() {
+    return this.running && !this.paused;
+  }
+
+  // Scannen anhalten/fortsetzen. Mehrere Gründe möglich; fortgesetzt wird erst,
+  // wenn keiner mehr besteht. Der Ausbreiten-Durchgang bleibt erhalten.
+  setPaused(reason, on) {
+    const was = this.paused;
+    if (on) this.pauses.add(reason);
+    else this.pauses.delete(reason);
+    if (this.paused === was) return;
+    if (this.paused) {
+      this.loopGen++;
+      this.video.pause?.();
+      this.lastDetections = { t: 0, list: [], debug: null };
+      this.ui.hint(null);
+      return;
+    }
+    // Die Kamera kann inzwischen bewegt worden sein: Tracking neu ansetzen
+    // (Ausbreiten: neues Segment, das sich über bekannte Karten wieder einfügt;
+    // Stapel: keine Scheinbewegung gegenüber dem Bild vor der Pause)
+    this.vision?.postMessage({ type: 'reset', full: true });
+    this.lastTrackId = null;
+    this.sharpHist = [];
+    this.resets = [];
+    this.video.play?.()?.catch?.(() => {});
+    if (this.running) this.startLoops();
+  }
+
+  startLoops() {
+    const gen = ++this.loopGen;
+    this.schedule(gen);
     const drawLoop = () => {
-      if (!this.running) return;
+      if (gen !== this.loopGen || !this.active) return;
       this.drawOverlay();
       requestAnimationFrame(drawLoop);
     };
     requestAnimationFrame(drawLoop);
   }
 
-  stop() {
-    this.running = false;
+  schedule(gen = this.loopGen) {
+    if (gen !== this.loopGen || !this.active) return;
+    const cb = (now) => {
+      if (gen === this.loopGen) this.onFrame(now, gen);
+    };
+    if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback(cb);
+    else requestAnimationFrame(cb);
   }
 
-  schedule() {
-    if (!this.running) return;
-    if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback((now, meta) => this.onFrame(now, meta));
-    else requestAnimationFrame((now) => this.onFrame(now, null));
-  }
-
-  onFrame(now) {
+  onFrame(now, gen = this.loopGen) {
     try {
-      if (this.running && this.visionReady && !this.visionBusy && this.video.videoWidth) this.dispatch(now);
+      if (this.active && this.visionReady && !this.visionBusy && this.video.videoWidth) this.dispatch(now);
     } finally {
-      this.schedule();
+      this.schedule(gen);
     }
   }
 
@@ -170,12 +217,13 @@ export class Scanner {
     }
     if (m.type !== 'track') return;
     this.visionBusy = false;
+    if (this.paused) return; // Ergebnis aus der Zeit vor der Pause verwerfen
     this.perf.onTrack();
     this.sharpHist.push(m.sharpness);
     if (this.sharpHist.length > 30) this.sharpHist.shift();
     if (m.quads?.length || this.quads.length) this.quads = (m.quads || []).map((q) => q.map(([x, y]) => [x / this.k, y / this.k]));
     if (this.mode === 'spread') {
-      this.spread.onTrack({ id: m.id, refId: m.refId, H: m.H, reset: m.reset });
+      this.spread.onTrack({ id: m.id, refId: m.refId, H: m.H, reset: m.reset, width: m.width, height: m.height });
       if (this.spread.frameTransform(m.id)) this.lastTrackId = m.id;
       const now = performance.now();
       if (m.reset && this.frameSeq > 5) this.resets.push(now);
@@ -198,6 +246,7 @@ export class Scanner {
     }
     if (m.type !== 'result') return;
     this.ocrBusy = false;
+    if (this.paused) return; // nichts zählen, solange ein Menü offen ist
     this.perf.onOcr(m.timings);
     this.lastDetections = { t: performance.now(), list: m.detections, debug: m.debugLines };
     if (this.mode === 'spread') this.handleSpread(m);
@@ -213,6 +262,7 @@ export class Scanner {
     }));
     const r = this.spread.onDetections(m.id, dets);
     if (!r.used) return;
+    if (r.relocalized && this.debug) console.debug(`spread: neu ausgerichtet (${this.spread.stats.merged} Phantome verschmolzen)`);
     const added = this.collection.setLayer(this.spread.counts());
     for (const name of added) {
       this.ui.last(name);

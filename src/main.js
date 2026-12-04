@@ -95,6 +95,42 @@ function showView(name) {
   $('list').classList.toggle('active', name === 'list');
   // Eine vergessene Auswahl soll später nicht nur einen Teil kopieren
   if (name !== 'list') listView?.sel.clear();
+  // In der Liste wird nicht gescannt
+  pauseScanning('list', name !== 'scanner');
+}
+
+// Scannen anhalten, solange ein Menü offen ist. Dauert das länger, wird auch
+// die Kamera freigegeben (Akku) und beim Zurückkehren neu gestartet.
+const CAMERA_RELEASE_MS = 30000;
+let releaseTimer = null;
+let cameraReleased = false;
+function pauseScanning(reason, on) {
+  if (on) {
+    scanner.setPaused(reason, true);
+    if (!releaseTimer && camera.stream) {
+      releaseTimer = setTimeout(() => {
+        releaseTimer = null;
+        if (!scanner.paused || !camera.stream) return;
+        camera.stop();
+        cameraReleased = true;
+      }, CAMERA_RELEASE_MS);
+    }
+    return;
+  }
+  if (!scanner.pauses.has(reason)) return;
+  const last = scanner.pauses.size === 1;
+  if (last) {
+    clearTimeout(releaseTimer);
+    releaseTimer = null;
+  }
+  if (last && cameraReleased) {
+    // Erst die Kamera wieder starten, dann weiterscannen
+    startCamera()
+      .catch((e) => toast(`Kamera nicht verfügbar: ${e.message || e}`))
+      .finally(() => scanner.setPaused(reason, false));
+    return;
+  }
+  scanner.setPaused(reason, false);
 }
 
 // ---------- App ----------
@@ -186,6 +222,7 @@ function applyCameraInfo(info) {
 }
 
 async function startCamera() {
+  cameraReleased = false;
   const height = Number(settings.resolution);
   // Ohne eigene Wahl in den Einstellungen: Standardkamera ("camera2 2"), falls vorhanden.
   // Die Namen kennt der Browser erst nach der Kamera-Erlaubnis.
@@ -234,8 +271,10 @@ $('btn-start').addEventListener('click', async () => {
 const dlg = $('settings');
 $('btn-settings').addEventListener('click', () => {
   renderHwInfo();
+  pauseScanning('settings', true);
   dlg.showModal();
 });
+dlg.addEventListener('close', () => pauseScanning('settings', false));
 $('set-resolution').value = settings.resolution;
 $('set-backend').value = settings.backend;
 $('set-sound').checked = settings.sound;

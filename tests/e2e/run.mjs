@@ -55,11 +55,25 @@ try {
       await page.click(scenario === 'stack' ? '#mode-stack' : '#mode-spread');
       await page.click('#btn-start');
       const t0 = Date.now();
-      // Stapel: einmal durch; Ausbreiten: Video läuft ~1,6× (Schleife darf nichts doppelt zählen)
+      // Stapel: einmal durch; Ausbreiten: Video läuft ~3× hin und her (Schleifen
+      // und Tracking-Sprünge am Videoende dürfen nichts doppelt zählen)
       const d = JSON.parse(readFileSync(join(dir, `${scenario}.duration.json`), 'utf8'));
-      const dur = scenario === 'stack' ? d.content_s + 3 : d.total_s * 1.6;
+      const dur = scenario === 'stack' ? d.content_s + 3 : d.total_s * 3;
+      const pauseAt = scenario === 'spread' ? dur * 0.4 : Infinity;
+      let pauseFail = null;
       let i = 0;
       while ((Date.now() - t0) / 1000 < dur) {
+        // Mitten im Scan die Liste öffnen: dort darf nichts gezählt werden
+        if ((Date.now() - t0) / 1000 >= pauseAt && pauseFail === null) {
+          await page.click('#btn-list');
+          const before = await page.textContent('#counter');
+          await page.waitForTimeout(4000);
+          const after = await page.textContent('#counter');
+          const videoPaused = await page.$eval('#video', (v) => v.paused);
+          pauseFail = before !== after || !videoPaused ? `Liste offen: Zähler ${before} -> ${after}, Video angehalten: ${videoPaused}` : '';
+          console.log(`Pause in der Liste: ${pauseFail || `ok (Zähler blieb bei ${after}, Video angehalten)`}`);
+          await page.click('#btn-back');
+        }
         await page.waitForTimeout(2000);
         const status = await page.textContent('#status-chip');
         const counter = await page.textContent('#counter');
@@ -74,6 +88,7 @@ try {
       const got = Object.fromEntries(text.split('\n').filter(Boolean).map((l) => { const m = /^(\d+) (.*)$/.exec(l); return [m[2], Number(m[1])]; }));
       const want = JSON.parse(readFileSync(join(dir, `${scenario}.expected.json`), 'utf8'));
       const diff = [...new Set([...Object.keys(got), ...Object.keys(want)])].filter((n) => got[n] !== want[n]).map((n) => `${n}: erkannt ${got[n] || 0}, erwartet ${want[n] || 0}`);
+      if (pauseFail) diff.push(pauseFail);
       console.log(diff.length ? 'ABWEICHUNGEN:\n' + diff.join('\n') : 'ERGEBNIS: exakt richtig');
       ok = diff.length === 0;
     } else ok = true;
