@@ -1,0 +1,8 @@
+node_modules/
+dist/
+public/vendor/
+public/models/
+public/data/cards.json
+tests/e2e/.cache/
+*.y4m
+.DS_Store

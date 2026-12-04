@@ -1,0 +1,80 @@
+// E2E-Test mit Chromiums Fake-Kamera.
+// Voraussetzungen: npm run build, Testvideos (python tests/e2e/make_videos.py <ordner>)
+// Nutzung: node tests/e2e/run.mjs [spread|stack|smoke] [video-ordner]
+import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+// Playwright lokal oder global (NODE_PATH) laden
+const { chromium } = await import('playwright').catch(() => createRequire(import.meta.url)('playwright'));
+
+const scenario = process.argv[2] || 'stack';
+const dir = resolve(process.argv[3] || 'tests/e2e/.cache');
+const shots = resolve(process.env.SHOTS || join(dir, 'shots'));
+mkdirSync(shots, { recursive: true });
+const PORT = 4173 + Math.floor(Math.random() * 500);
+const URL_ = `http://127.0.0.1:${PORT}/mtg_scanner/`;
+
+const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', 'preview', '--host', '127.0.0.1', '--port', String(PORT), '--strictPort'], { stdio: 'pipe' });
+await new Promise((r) => {
+  server.stdout.on('data', (d) => d.toString().includes('Local') && r());
+  setTimeout(r, 5000);
+});
+
+const video = scenario === 'smoke' ? null : join(dir, `${scenario}.y4m`);
+if (video && !existsSync(video)) throw new Error(`Video fehlt: ${video}`);
+const args = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--enable-unsafe-webgpu', '--autoplay-policy=no-user-gesture-required'];
+if (video) args.push(`--use-file-for-fake-video-capture=${video}`);
+const browser = await chromium.launch({ args });
+const page = await browser.newPage({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 1 });
+// Headless-Chromium hat nur eine Software-GPU: standardmäßig CPU-Backend testen
+const backend = process.env.BACKEND || 'wasm';
+// TRACE=datei: Debug-Modus an und alle Debug-Ausgaben in die Datei schreiben
+const trace = process.env.TRACE;
+await page.addInitScript(([b, debug]) => {
+  const k = 'mtg-scanner.settings.v1';
+  const s = JSON.parse(localStorage.getItem(k) || '{}');
+  if (s.backend !== b || !!s.debug !== debug) localStorage.setItem(k, JSON.stringify({ ...s, backend: b, debug }));
+}, [backend, !!trace]);
+const logs = [];
+page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
+page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}`));
+let ok = false;
+try {
+  await page.goto(URL_);
+  // Erster Besuch: Service Worker übernimmt und lädt einmal neu (Cross-Origin-Isolation)
+  await page.waitForFunction(() => self.crossOriginIsolated, null, { timeout: 30000 }).catch(() => logs.push('WARN: nicht isoliert'));
+  await page.waitForSelector('#btn-start:not([disabled])', { timeout: 180000 });
+  console.log('Status:', await page.textContent('#load-text'));
+  if (scenario !== 'smoke') {
+    await page.click(scenario === 'stack' ? '#mode-stack' : '#mode-spread');
+    await page.click('#btn-start');
+    const t0 = Date.now();
+    const dur = scenario === 'stack' ? JSON.parse(readFileSync(join(dir, 'stack.duration.json'), 'utf8')).content_s + 3 : 19.6 * 1.6;
+    let i = 0;
+    while ((Date.now() - t0) / 1000 < dur) {
+      await page.waitForTimeout(2000);
+      const status = await page.textContent('#status-chip');
+      const counter = await page.textContent('#counter');
+      console.log(`${((Date.now() - t0) / 1000).toFixed(0)}s  ${counter}  |  ${status}`);
+      if (i++ % 3 === 0) await page.screenshot({ path: join(shots, `${scenario}-${String(i).padStart(2, '0')}.png`) });
+    }
+    if (scenario === 'spread') await page.click('#btn-undo'); // "Neue Auslage" = übernehmen
+    await page.click('#btn-list');
+    const text = await page.textContent('#export-preview');
+    await page.screenshot({ path: join(shots, `${scenario}-list.png`) });
+    console.log('--- Export ---\n' + text);
+    const got = Object.fromEntries(text.split('\n').filter(Boolean).map((l) => { const m = /^(\d+) (.*)$/.exec(l); return [m[2], Number(m[1])]; }));
+    const want = JSON.parse(readFileSync(join(dir, `${scenario}.expected.json`), 'utf8'));
+    const diff = [...new Set([...Object.keys(got), ...Object.keys(want)])].filter((n) => got[n] !== want[n]).map((n) => `${n}: erkannt ${got[n] || 0}, erwartet ${want[n] || 0}`);
+    console.log(diff.length ? 'ABWEICHUNGEN:\n' + diff.join('\n') : 'ERGEBNIS: exakt richtig');
+    ok = diff.length === 0;
+  } else ok = true;
+} finally {
+  console.log('--- Konsole ---\n' + logs.filter((l) => !l.includes('[debug]')).slice(-40).join('\n'));
+  if (trace) writeFileSync(trace, logs.join('\n'));
+  await browser.close();
+  server.kill();
+}
+process.exit(ok ? 0 : 1);

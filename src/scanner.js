@@ -1,0 +1,272 @@
+// Steuerung der Scan-Pipeline:
+// Kamera-Frame → Vision-Worker (Bewegung, Schärfe) + OCR-Worker (Titel) → Zähl-Logik → Liste
+import { SpreadCounter } from './lib/spread.js';
+import { StackCounter } from './lib/stack.js';
+import { PerfController } from './perf.js';
+
+const TRACK_W = 640;
+
+export class Scanner {
+  constructor({ video, overlay, collection, feedback, ui }) {
+    this.video = video;
+    this.overlay = overlay;
+    this.collection = collection;
+    this.feedback = feedback; // (name, kind) => void
+    this.ui = ui; // {status(text), hint(text|null), last(name)}
+    this.mode = 'spread';
+    this.running = false;
+    this.spread = new SpreadCounter();
+    this.stack = new StackCounter();
+    this.perf = new PerfController();
+    this.frameSeq = 0;
+    this.visionBusy = false;
+    this.ocrBusy = false;
+    this.ocrReady = false;
+    this.visionReady = false;
+    this.lastTrackId = null;
+    this.lastDetections = { t: 0, list: [], debug: null };
+    this.quads = [];
+    this.sharpHist = [];
+    this.resets = [];
+    this.debug = false;
+    this.info = {};
+  }
+
+  // ---------- Worker ----------
+
+  async initWorkers({ base, version, backend, cardsUrl, onProgress }) {
+    this.ocr = new Worker(new URL('./workers/ocr.worker.js', import.meta.url), { type: 'module' });
+    this.vision = new Worker(`${base}workers/vision.worker.js?v=${version}`);
+    const ocrReady = new Promise((resolve, reject) => {
+      this.ocr.onmessage = (e) => {
+        const m = e.data;
+        if (m.type === 'status') onProgress?.(m.text);
+        else if (m.type === 'ready') {
+          this.ocrReady = true;
+          this.info.ocr = m;
+          this.perf.setBackend(m.backend);
+          this.ocr.onmessage = (ev) => this.onOcrMessage(ev.data);
+          resolve(m);
+        } else if (m.type === 'error') reject(new Error(m.message));
+      };
+    });
+    const visionReady = new Promise((resolve, reject) => {
+      this.vision.onmessage = (e) => {
+        if (e.data.type === 'ready') {
+          this.visionReady = true;
+          this.vision.onmessage = (ev) => this.onVisionMessage(ev.data);
+          resolve();
+        } else if (e.data.type === 'error') reject(new Error(e.data.message));
+      };
+      this.vision.onerror = (e) => reject(new Error(e.message || 'Vision-Worker konnte nicht starten'));
+    });
+    // Annahme Hochformat-Video (für WebNN, das feste Größen braucht)
+    this.ocr.postMessage({ type: 'init', base, version, backend, cardsUrl, detShape: [736, 1280] });
+    this.vision.postMessage({ type: 'init', base, version });
+    const [ocrInfo] = await Promise.all([ocrReady, visionReady]);
+    return ocrInfo;
+  }
+
+  // ---------- Steuerung ----------
+
+  setMode(mode) {
+    if (mode === this.mode) return;
+    this.finishSpread();
+    this.mode = mode;
+    this.stack.reset();
+    this.vision?.postMessage({ type: 'reset' });
+  }
+
+  // Ausbreiten-Sitzung abschließen: gezählte Karten fest übernehmen
+  finishSpread() {
+    this.collection.commitLayer();
+    this.spread.reset();
+    this.lastTrackId = null;
+    this.vision?.postMessage({ type: 'reset' });
+  }
+
+  start() {
+    if (this.running) return;
+    this.running = true;
+    this.schedule();
+    const drawLoop = () => {
+      if (!this.running) return;
+      this.drawOverlay();
+      requestAnimationFrame(drawLoop);
+    };
+    requestAnimationFrame(drawLoop);
+  }
+
+  stop() {
+    this.running = false;
+  }
+
+  schedule() {
+    if (!this.running) return;
+    if (this.video.requestVideoFrameCallback) this.video.requestVideoFrameCallback((now, meta) => this.onFrame(now, meta));
+    else requestAnimationFrame((now) => this.onFrame(now, null));
+  }
+
+  onFrame(now) {
+    try {
+      if (this.running && this.visionReady && !this.visionBusy && this.video.videoWidth) this.dispatch(now);
+    } finally {
+      this.schedule();
+    }
+  }
+
+  dispatch(now) {
+    const vw = this.video.videoWidth, vh = this.video.videoHeight;
+    const id = ++this.frameSeq;
+    const tw = TRACK_W, th = Math.round((TRACK_W * vh) / vw);
+    this.k = tw / vw; // Video-Pixel -> Tracking-Pixel
+    this.visionBusy = true;
+    const wantQuads = this.debug || id % 3 === 0;
+    createImageBitmap(this.video, { resizeWidth: tw, resizeHeight: th, resizeQuality: 'low' })
+      .then((bitmap) => this.vision.postMessage({ type: 'track', id, ts: now, bitmap, quads: wantQuads }, [bitmap]))
+      .catch(() => (this.visionBusy = false));
+
+    if (this.ocrReady && !this.ocrBusy && this.ocrAllowed()) {
+      this.ocrBusy = true;
+      const roi = this.mode === 'stack' ? this.stackRoi(vw, vh) : null;
+      const skip = this.mode === 'spread' && this.lastTrackId !== null
+        ? this.spread.skipRegions(this.lastTrackId).map((r) => ({ cx: r.cx / this.k, cy: r.cy / this.k, r: r.r / this.k }))
+        : [];
+      createImageBitmap(this.video)
+        .then((bitmap) =>
+          this.ocr.postMessage(
+            { type: 'frame', id, bitmap, roi, longSide: this.mode === 'stack' ? Math.min(this.perf.longSide, 960) : this.perf.longSide, maxCandidates: this.mode === 'stack' ? 12 : this.perf.maxCandidates, skip, debug: this.debug, t: now },
+            [bitmap],
+          ),
+        )
+        .catch(() => (this.ocrBusy = false));
+    }
+  }
+
+  ocrAllowed() {
+    if (this.mode !== 'spread') return true;
+    // Unscharfe Frames überspringen (Bewegungsunschärfe)
+    const last = this.sharpHist[this.sharpHist.length - 1];
+    if (last === undefined) return true;
+    const sorted = this.sharpHist.slice().sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    return last >= median * 0.45;
+  }
+
+  // Stapel: nur den sichtbaren Bildausschnitt auswerten (großzügig um den Rahmen)
+  stackRoi(vw, vh) {
+    const v = this.overlay.visibleRect();
+    const x = Math.max(0, Math.floor(v.x)), y = Math.max(0, Math.floor(v.y));
+    return [x, y, Math.min(vw - x, Math.ceil(v.w)), Math.min(vh - y, Math.ceil(v.h))];
+  }
+
+  // ---------- Ergebnisse ----------
+
+  onVisionMessage(m) {
+    if (m.type === 'error') {
+      this.visionBusy = false;
+      console.warn('Vision:', m.message);
+      return;
+    }
+    if (m.type !== 'track') return;
+    this.visionBusy = false;
+    this.perf.onTrack();
+    this.sharpHist.push(m.sharpness);
+    if (this.sharpHist.length > 30) this.sharpHist.shift();
+    if (m.quads?.length || this.quads.length) this.quads = (m.quads || []).map((q) => q.map(([x, y]) => [x / this.k, y / this.k]));
+    if (this.mode === 'spread') {
+      this.spread.onTrack({ id: m.id, refId: m.refId, H: m.H, reset: m.reset });
+      if (this.spread.frameTransform(m.id)) this.lastTrackId = m.id;
+      const now = performance.now();
+      if (m.reset && this.frameSeq > 5) this.resets.push(now);
+      this.resets = this.resets.filter((t) => now - t < 2500);
+      const blurry = !this.ocrAllowed();
+      this.ui.hint(this.resets.length >= 2 ? 'Langsamer bewegen' : blurry ? 'Unscharf – ruhiger halten' : null);
+    } else {
+      this.stack.onMotion(m.residual, m.ts, m.motion);
+      if (this.debug) console.debug(`stack motion t=${Math.round(m.ts)} res=${(m.residual ?? -1).toFixed(1)} raw=${m.motion.toFixed(1)} H=${!!m.H}`);
+      this.ui.hint(null);
+    }
+  }
+
+  onOcrMessage(m) {
+    if (m.type === 'error') {
+      this.ocrBusy = false;
+      console.warn('OCR:', m.message);
+      this.ui.status('OCR-Fehler: ' + m.message);
+      return;
+    }
+    if (m.type !== 'result') return;
+    this.ocrBusy = false;
+    this.perf.onOcr(m.timings);
+    this.lastDetections = { t: performance.now(), list: m.detections, debug: m.debugLines };
+    if (this.mode === 'spread') this.handleSpread(m);
+    else this.handleStack(m);
+    this.updateStatus(m);
+  }
+
+  handleSpread(m) {
+    const k = this.k;
+    const dets = m.detections.map((d) => ({
+      ...d,
+      rect: { cx: d.rect.cx * k, cy: d.rect.cy * k, w: d.rect.w * k, h: d.rect.h * k, angle: d.rect.angle },
+    }));
+    const r = this.spread.onDetections(m.id, dets);
+    if (!r.used) return;
+    const added = this.collection.setLayer(this.spread.counts());
+    for (const name of added) {
+      this.ui.last(name);
+      this.feedback(name, 'soft');
+    }
+  }
+
+  handleStack(m) {
+    const g = this.overlay.stackGuide();
+    // Titel der obersten Karte: größte Schrift, horizontal im Bereich des Rahmens
+    const cand = m.detections.filter((d) => d.rect.cx > g.x - g.w * 0.25 && d.rect.cx < g.x + g.w * 1.25);
+    cand.sort((a, b) => b.rect.h - a.rect.h);
+    const det = cand[0] || null;
+    const counted = this.stack.onFrame(m.t ?? performance.now(), det);
+    if (this.debug) console.debug(`stack read t=${Math.round(m.t)} ${det ? det.name + ' h=' + Math.round(det.rect.h) + ' cx=' + Math.round(det.rect.cx) : '-'} -> ${counted || ''} [${this.stack.status.state}]`);
+    if (counted) {
+      this.collection.add(counted, 1);
+      this.ui.last(counted);
+      this.overlay.showFlash(counted);
+      this.feedback(counted, 'strong');
+    }
+  }
+
+  // Stapel: letzte Karte noch einmal zählen
+  repeatLast() {
+    const name = this.stack.manualRepeat();
+    if (name) {
+      this.collection.add(name, 1);
+      this.feedback(name, 'strong');
+    }
+    return name;
+  }
+
+  updateStatus(m) {
+    const o = this.info.ocr || {};
+    const be = { webnn: 'WebNN', 'webgpu-fp16': 'WebGPU FP16', webgpu: 'WebGPU', wasm: `CPU ×${o.threads || 1}` }[o.backend] || o.backend;
+    this.ui.status(
+      `${be} · OCR ${this.perf.ocrFps.toFixed(1)}/s (${Math.round(m.timings.total)} ms) · Tracking ${this.perf.trackFps.toFixed(0)}/s · ${m.candidates}/${m.lines} Zeilen`,
+    );
+  }
+
+  drawOverlay() {
+    const fresh = performance.now() - this.lastDetections.t < 700;
+    const state = {
+      mode: this.mode,
+      detections: fresh ? this.lastDetections.list : [],
+      debugLines: this.debug && fresh ? this.lastDetections.debug : null,
+      quads: this.debug ? this.quads : null,
+      stackState: this.stack.status.state,
+      stackHint: this.stack.status.state === 'counted' ? 'Gezählt – Karte abnehmen' : this.stack.status.state === 'ready-again' ? 'Bereit für die nächste Karte' : 'Karte in den Rahmen legen',
+    };
+    if (this.mode === 'spread' && this.lastTrackId !== null) {
+      state.instances = this.spread.visibleInstances(this.lastTrackId).map((i) => ({ ...i, x: i.x / this.k, y: i.y / this.k }));
+    }
+    this.overlay.draw(state);
+  }
+}

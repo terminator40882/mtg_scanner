@@ -1,0 +1,96 @@
+# MTG Scanner
+
+Progressive Web App, die mit der Handykamera **Magic-the-Gathering-Karten am Namen erkennt** und daraus eine Liste im **Moxfield-Plaintext-Format** baut (`2 Lightning Bolt`). Die Liste lässt sich mit einem Knopfdruck kopieren. Die Texterkennung läuft komplett auf dem Gerät, ohne Server und ohne API-Key. Nach dem ersten Laden funktioniert die App auch offline.
+
+## Zwei Scan-Modi
+
+| Modus | Für | So zählt die App |
+|---|---|---|
+| **Ausbreiten** | Karten liegen auf dem Tisch, du fährst mit der Kamera darüber | Jede Karte bekommt über die Kamerabewegung eine Position auf dem Tisch. Dieselbe Karte in vielen Bildern zählt einmal. Zwei gleiche Karten an verschiedenen Stellen zählen zweimal. Grün markiert = gezählt, gelb = noch unsicher. |
+| **Stapel** | Karten einzeln vom Stapel nehmen | Die Karte im Rahmen wird nach zwei übereinstimmenden Lesungen gezählt (Ton + Vibration). Dieselbe Karte zählt erst nach einem Kartenwechsel erneut. Dafür rechnet die App die Bewegung des Handys heraus und erkennt, wenn die oberste Karte weggezogen wird, auch wenn darunter eine identische liegt. So zählen zwei gleiche Karten hintereinander als 2, und eine liegen bleibende Karte zählt auch beim Wackeln nicht doppelt. |
+
+In der **Liste** kannst du Anzahlen mit −/+ ändern, Namen antippen und korrigieren (mit Vorschlägen), Karten von Hand hinzufügen und alles kopieren oder teilen.
+
+## Hardware-Beschleunigung
+
+Die App nutzt, was der Browser hergibt, und wählt automatisch das schnellste Backend, das bei einem Selbsttest korrekt rechnet:
+
+1. **WebNN (NPU)**: nur wenn Chrome es freigibt (`chrome://flags` → „WebNN“), noch experimentell
+2. **WebGPU mit FP16**: Grafikchip mit halber Genauigkeit, gleiche Ergebnisse bei halber Modellgröße
+3. **WebGPU FP32**
+4. **CPU (WASM, SIMD, alle Kerne)**: Multithreading braucht Cross-Origin-Isolation. Da GitHub Pages keine Header setzen kann, übernimmt das der Service Worker (beim allerersten Besuch lädt die Seite deshalb einmal neu).
+
+Zusätzlich gilt:
+- OCR (GPU) und Bewegungs-Tracking (CPU) laufen parallel in eigenen Web Workern.
+- Unscharfe Frames werden übersprungen.
+- Bereits sicher erkannte Karten werden nicht erneut gelesen.
+- Die Detektionsauflösung passt sich der gemessenen Geschwindigkeit an.
+
+Welches Backend aktiv ist, steht im Status oben links und unter ⚙ → Hardware.
+
+**Tipps für das Handy:** Akku → Leistungsmodus „Hohe Leistung“, Energiesparmodus aus, Chrome aktuell halten, App über „Zum Startbildschirm hinzufügen“ installieren.
+
+## Technik
+
+- **OCR**: [PaddleOCR PP-OCRv5](https://huggingface.co/PaddlePaddle) (Textzeilen-Detektion + englische Erkennung, Apache-2.0) über [ONNX Runtime Web](https://onnxruntime.ai/)
+- **Tracking**: OpenCV.js (ORB-Features + RANSAC-Homographie)
+- **Namensabgleich**: alle ~35.000 Kartennamen von [Scryfall](https://scryfall.com/docs/api/bulk-data), Fuzzy-Matching mit Trigramm-Index und gewichteter Levenshtein-Distanz (typische OCR-Verwechslungen wie `l/I/1` und `rn/m` kosten weniger)
+- **Titelerkennung**: Nur Zeilen, die frei stehen (Kartenrand darüber, Bild darunter), kommen als Titel in Frage. Regeltext und Flavor-Text werden so nicht als Karte gezählt. Karten, die auf dem Kopf liegen, werden um 180° gedreht gelesen.
+- **Doppelseitige Karten** werden mit dem Namen der Vorderseite exportiert, Split-Karten mit vollem Namen (`Fire // Ice`).
+- Vite + vite-plugin-pwa (eigener Service Worker), Vanilla JS
+
+```
+src/
+  main.js              App-Start, UI-Verdrahtung, Einstellungen
+  scanner.js           Pipeline: Kamera → Vision- + OCR-Worker → Zähl-Logik
+  camera.js            Kamera, Taschenlampe, Zoom, Wake Lock
+  perf.js              adaptive Auflösung/Last
+  sw.js                Service Worker (Offline + COOP/COEP)
+  workers/ocr.worker.js  ONNX Runtime, Backend-Wahl, PP-OCR
+  lib/                 testbare Logik (Matcher, OCR-Vor-/Nachverarbeitung,
+                       Titelauswahl, Ausbreiten-/Stapel-Zähler, Liste)
+  ui/                  Overlay, Liste
+public/workers/vision.worker.js   OpenCV: Tracking, Schärfe, Kartenumrisse
+scripts/               Build-Skripte (Kartennamen, Modelle, Vendor-Dateien)
+tests/                 Vitest-Tests + E2E mit Fake-Kamera
+```
+
+## Entwicklung
+
+```bash
+npm ci
+pip install onnx onnxruntime        # für die FP16-Modelle
+npm run prepare-assets              # ORT/OpenCV kopieren, Kartennamen + OCR-Modelle laden
+npm run dev                         # http://localhost:5173
+npm test                            # Unit-Tests
+npm run build && npm run preview    # Produktions-Build testen
+```
+
+Kamera-Zugriff braucht HTTPS oder `localhost`. Zum Testen auf dem Handy im selben WLAN eignet sich z. B. ein HTTPS-Tunnel oder direkt GitHub Pages.
+
+### E2E-Test mit simulierter Kamera
+
+```bash
+pip install pillow numpy
+python tests/e2e/make_videos.py tests/e2e/.cache   # erzeugt Testvideos aus Scryfall-Bildern
+npm run build
+node tests/e2e/run.mjs stack tests/e2e/.cache
+node tests/e2e/run.mjs spread tests/e2e/.cache
+```
+
+Der Test läuft headless auf der CPU (`BACKEND=webgpu` erzwingt WebGPU, falls vorhanden). Mit `TRACE=trace.log` werden die Debug-Ausgaben (Lesungen, Bewegungsmaße) in eine Datei geschrieben.
+
+## Deployment auf GitHub Pages
+
+1. Im Repository: **Settings → Pages → Source: „GitHub Actions“** auswählen (einmalig).
+2. Auf `main` pushen bzw. den Pull Request mergen. Der Workflow `.github/workflows/deploy.yml` baut alles und veröffentlicht es.
+3. Die App liegt dann unter `https://<benutzer>.github.io/mtg_scanner/`.
+
+Der Workflow läuft zusätzlich jede Woche, damit neue Karten-Sets in der Namensliste landen.
+
+## Hinweise
+
+- Die Erkennung hängt von Licht und Schärfe ab. Foils spiegeln stark, Licht von der Seite hilft.
+- Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein.
+- Die Liste lässt sich immer von Hand korrigieren.
+- Kartendaten von Scryfall. Magic: The Gathering ist eine Marke von Wizards of the Coast. Diese App steht in keiner Verbindung zu Wizards of the Coast, Scryfall oder Moxfield.

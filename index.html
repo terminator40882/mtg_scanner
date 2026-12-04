@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="theme-color" content="#0f1115" />
+    <meta name="description" content="Magic-Karten per Kamera scannen und als Moxfield-Liste kopieren" />
+    <link rel="icon" href="icons/favicon-64.png" type="image/png" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+    <title>MTG Scanner</title>
+  </head>
+  <body>
+    <main id="app">
+      <!-- Scanner -->
+      <section id="scanner" class="view active" aria-label="Scanner">
+        <video id="video" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+
+        <header class="topbar">
+          <div class="segmented" role="tablist" aria-label="Scan-Modus">
+            <button id="mode-spread" role="tab" aria-selected="true" class="active">Ausbreiten</button>
+            <button id="mode-stack" role="tab" aria-selected="false">Stapel</button>
+          </div>
+          <button id="btn-settings" class="icon-btn" aria-label="Einstellungen">⚙</button>
+        </header>
+
+        <div id="status-chip" class="chip" aria-live="polite">Lade …</div>
+        <div id="hint" class="hint hidden" aria-live="polite"></div>
+        <div id="toast" class="toast hidden" aria-live="assertive"></div>
+
+        <div class="side-controls">
+          <button id="btn-torch" class="icon-btn hidden" aria-label="Taschenlampe" aria-pressed="false">🔦</button>
+          <input id="zoom" class="zoom hidden" type="range" min="1" max="1" step="0.1" value="1" aria-label="Zoom" />
+        </div>
+
+        <footer class="bottombar">
+          <div class="last">
+            <div id="last-name" class="last-name">Noch keine Karte</div>
+            <div id="counter" class="counter">0 Karten · 0 verschieden</div>
+          </div>
+          <div class="actions">
+            <button id="btn-undo" class="btn ghost" disabled>Rückgängig</button>
+            <button id="btn-plus" class="btn ghost hidden">+1</button>
+            <button id="btn-list" class="btn primary">Liste</button>
+          </div>
+        </footer>
+
+        <div id="start" class="start">
+          <div class="start-card">
+            <img src="icons/icon-192.png" alt="" width="96" height="96" />
+            <h1>MTG Scanner</h1>
+            <p>Karten per Kamera erfassen und als Moxfield-Liste kopieren.</p>
+            <div id="load-progress" class="progress"><div></div></div>
+            <p id="load-text" class="small">Bereite vor …</p>
+            <button id="btn-start" class="btn primary big" disabled>Kamera starten</button>
+            <button id="btn-start-list" class="btn ghost">Nur Liste ansehen</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Liste -->
+      <section id="list" class="view" aria-label="Kartenliste">
+        <header class="list-header">
+          <button id="btn-back" class="icon-btn" aria-label="Zurück zum Scanner">←</button>
+          <div>
+            <h2>Kartenliste</h2>
+            <div id="list-summary" class="small">0 Karten</div>
+          </div>
+        </header>
+        <div class="add-row">
+          <input id="add-input" type="search" placeholder="Karte manuell hinzufügen …" autocomplete="off" list="add-suggestions" />
+          <datalist id="add-suggestions"></datalist>
+          <button id="btn-add" class="btn ghost">+</button>
+        </div>
+        <ul id="entries" class="entries"></ul>
+        <p id="list-empty" class="empty">Noch keine Karten gescannt.</p>
+        <details class="preview">
+          <summary>Vorschau (Moxfield-Format)</summary>
+          <pre id="export-preview"></pre>
+        </details>
+        <footer class="list-actions">
+          <button id="btn-clear" class="btn danger">Leeren</button>
+          <button id="btn-share" class="btn ghost">Teilen</button>
+          <button id="btn-copy" class="btn primary">Kopieren</button>
+        </footer>
+      </section>
+
+      <!-- Einstellungen -->
+      <dialog id="settings" aria-label="Einstellungen">
+        <form method="dialog">
+          <h2>Einstellungen</h2>
+          <label>Kamera <select id="set-camera"></select></label>
+          <label>Auflösung
+            <select id="set-resolution">
+              <option value="2160">4K (beste Erkennung kleiner Karten)</option>
+              <option value="1080">1080p (schneller)</option>
+            </select>
+          </label>
+          <label>Rechen-Backend
+            <select id="set-backend">
+              <option value="auto">Automatisch (empfohlen)</option>
+              <option value="webnn">WebNN (NPU, experimentell)</option>
+              <option value="webgpu-fp16">WebGPU FP16</option>
+              <option value="webgpu">WebGPU FP32</option>
+              <option value="wasm">CPU (WASM, alle Kerne)</option>
+            </select>
+          </label>
+          <label class="check"><input id="set-sound" type="checkbox" checked /> Ton bei erkannter Karte</label>
+          <label class="check"><input id="set-vibrate" type="checkbox" checked /> Vibration bei erkannter Karte</label>
+          <label class="check"><input id="set-debug" type="checkbox" /> Erkannte Textzeilen anzeigen (Debug)</label>
+          <h3>Hardware</h3>
+          <pre id="hw-info" class="small"></pre>
+          <h3>Tipps</h3>
+          <ul class="small tips">
+            <li><b>Ausbreiten:</b> Handy ruhig und langsam über die Karten führen, Titel sollten gut lesbar sein. Grün = gezählt, gelb = noch unsicher.</li>
+            <li><b>Stapel:</b> Karte in den Rahmen legen, warten bis sie gezählt ist (Ton), dann abnehmen. Gleiche Karten hintereinander werden einzeln gezählt.</li>
+            <li>Für maximale Leistung: Akku → Leistungsmodus „Hohe Leistung“, Energiesparmodus aus, Chrome aktuell halten, App zum Startbildschirm hinzufügen.</li>
+            <li>NPU testen: <code>chrome://flags</code> → „WebNN“ aktivieren, dann Backend „WebNN“ wählen.</li>
+            <li>Foils spiegeln stark: Licht von der Seite, Taschenlampe ggf. aus.</li>
+          </ul>
+          <p id="about" class="small"></p>
+          <div class="dialog-actions"><button class="btn primary" value="close">Schließen</button></div>
+        </form>
+      </dialog>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
