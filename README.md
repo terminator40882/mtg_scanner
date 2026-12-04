@@ -101,8 +101,8 @@ Der Test läuft headless auf der CPU (`BACKEND=webgpu` erzwingt WebGPU, falls vo
 
 ## Deployment auf GitHub Pages
 
-1. Im Repository: **Settings → Pages → Source: „GitHub Actions“** auswählen (einmalig).
-2. Auf `main` pushen bzw. den Pull Request mergen. Der Workflow `.github/workflows/deploy.yml` baut alles und veröffentlicht es.
+1. Im Repository einmalig: **Settings → Pages → Build and deployment → Source: „GitHub Actions“**. Nicht „Deploy from a branch“: Damit liefert GitHub den ungebauten Quellcode aus. Die Seite hat dann kein Design, funktioniert nicht und lässt sich nicht installieren. Die App zeigt in diesem Fall einen Hinweis.
+2. Auf den Standard-Branch des Repos pushen (bzw. einen Pull Request dorthin mergen). Der Workflow `.github/workflows/deploy.yml` lädt Kartendaten und OCR-Modelle, testet, baut und veröffentlicht. Andere Branches werden nur gebaut und getestet. Manuell starten: Actions → „Build & Deploy (GitHub Pages)“ → „Run workflow“.
 3. Die App liegt dann unter `https://<benutzer>.github.io/mtg_scanner/`.
 
 Der Workflow läuft zusätzlich jede Woche, damit neue Karten-Sets in der Namensliste landen.

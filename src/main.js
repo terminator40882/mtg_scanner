@@ -307,4 +307,6 @@ async function boot() {
   }
 }
 
+// Für das Sicherheitsnetz in index.html: Oberfläche ist eingerichtet
+window.__mtgBooted = true;
 boot();

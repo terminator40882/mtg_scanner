@@ -1,8 +1,9 @@
 name: Build & Deploy (GitHub Pages)
 
+# Gebaut und getestet wird jeder Push. Veröffentlicht wird nur der
+# Standard-Branch des Repos (Settings → Pages → Source: "GitHub Actions").
 on:
   push:
-    branches: [main]
   pull_request:
   schedule:
     # wöchentlich neu bauen, damit neue Karten-Sets in der Namensliste landen
@@ -48,12 +49,12 @@ jobs:
         run: npm run build
 
       - uses: actions/upload-pages-artifact@v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'schedule' || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch)
         with:
           path: dist
 
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch)
     needs: build
     runs-on: ubuntu-latest
     environment:

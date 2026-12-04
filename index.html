@@ -132,6 +132,24 @@
       </dialog>
       <div id="toast" class="toast hidden" aria-live="assertive"></div>
     </main>
+    <!-- Sicherheitsnetz: falls die App nicht startet (z. B. weil GitHub Pages den
+         ungebauten Quellcode ausliefert), statt einer kaputten Seite einen Hinweis zeigen.
+         Bewusst mit Inline-Styles, damit es auch ohne das App-CSS lesbar ist. -->
+    <div id="boot-fail" role="alert" style="display:none;position:fixed;inset:0;z-index:100;background:#0f1115;color:#eef0f3;font:16px/1.5 system-ui,sans-serif;padding:32px 24px;overflow:auto">
+      <h1 style="font-size:22px;margin:0 0 12px">MTG Scanner konnte nicht geladen werden</h1>
+      <p style="margin:0 0 12px">Bitte die Seite neu laden. Hilft das nicht, mit einem aktuellen Chrome öffnen.</p>
+      <p style="margin:0;color:#9aa3ad;font-size:14px">Hinweis für den Betreiber: Unter Settings → Pages muss als Quelle „GitHub Actions“ eingestellt sein, nicht „Deploy from a branch“. Sonst wird der ungebaute Quellcode ausgeliefert.</p>
+    </div>
+    <noscript><p style="padding:24px;color:#eef0f3;font:16px system-ui,sans-serif">Diese App braucht JavaScript.</p></noscript>
+    <script>
+      // Module-Skripte laufen vor dem load-Ereignis. Ist main.js bis dahin nicht
+      // gestartet (404, Syntaxfehler, zu alter Browser), Hinweis zeigen.
+      addEventListener('load', function () {
+        setTimeout(function () {
+          if (!window.__mtgBooted) document.getElementById('boot-fail').style.display = 'block';
+        }, 300);
+      });
+    </script>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>
