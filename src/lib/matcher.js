@@ -31,7 +31,10 @@ export function normalize(s) {
     .toLowerCase()
     .replace(/[’‘`´]/g, "'")
     .replace(/æ/g, 'ae')
-    .replace(/[^a-z0-9' ]+/g, ' ')
+    // Lücken in Un-Karten ("_____ Goblin") bleiben als eigenes Zeichen erhalten,
+    // sonst würde der Goblin-Token als "_____ Goblin" erkannt
+    .replace(/_+/g, ' _ ')
+    .replace(/[^a-z0-9'_ ]+/g, ' ')
     .replace(/'/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -186,6 +189,11 @@ export class CardMatcher {
     const need = aliasLen <= 4 ? 0.95 : aliasLen <= 7 ? 0.88 : minScore;
     const accepted = score >= need && (margin >= 0.04 || score >= 0.97);
     return { name, alias, score, margin, accepted, text: norm };
+  }
+
+  // Text ist (normalisiert) genau ein Kartenname
+  isExact(text) {
+    return this.byExact.has(normalize(text));
   }
 
   // Autovervollständigung für die manuelle Korrektur

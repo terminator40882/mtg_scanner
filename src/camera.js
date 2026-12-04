@@ -1,5 +1,14 @@
 // Kamera: Rückkamera wählen, hohe Auflösung, Fokus, Taschenlampe, Zoom, Wake Lock
 
+// Standardkamera, solange in den Einstellungen keine gewählt ist. Auf dem Oppo
+// Find X9 Ultra liefert Chrome Namen wie "camera2 0, facing back"; gewünscht
+// ist "camera2 2, facing back". Ohne Treffer: Browser-Standard (Rückkamera).
+export const DEFAULT_CAMERA = /\bcamera2 2\b/i;
+
+export function pickDefaultCamera(cams) {
+  return cams.find((c) => DEFAULT_CAMERA.test(c.label || '')) || null;
+}
+
 export class Camera {
   constructor(video) {
     this.video = video;
@@ -32,6 +41,8 @@ export class Camera {
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
     } catch (e) {
+      // Gespeicherte Kamera gibt es nicht mehr (z. B. nach Löschen der Website-Daten)
+      if (deviceId && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) return this.start({ deviceId: null, height });
       if (height > 1080) return this.start({ deviceId, height: 1080 });
       throw e;
     }

@@ -1,5 +1,5 @@
 import './styles.css';
-import { Camera } from './camera.js';
+import { Camera, pickDefaultCamera } from './camera.js';
 import { Collection } from './lib/collection.js';
 import { CardMatcher } from './lib/matcher.js';
 import { Overlay } from './ui/overlay.js';
@@ -186,7 +186,15 @@ function applyCameraInfo(info) {
 }
 
 async function startCamera() {
-  const info = await camera.start({ deviceId: settings.camera || null, height: Number(settings.resolution) });
+  const height = Number(settings.resolution);
+  // Ohne eigene Wahl in den Einstellungen: Standardkamera ("camera2 2"), falls vorhanden.
+  // Die Namen kennt der Browser erst nach der Kamera-Erlaubnis.
+  const deviceId = settings.camera || pickDefaultCamera(await Camera.listCameras())?.id || null;
+  let info = await camera.start({ deviceId, height });
+  if (!settings.camera && !deviceId) {
+    const pref = pickDefaultCamera(await Camera.listCameras());
+    if (pref && pref.id !== info.deviceId) info = await camera.start({ deviceId: pref.id, height });
+  }
   applyCameraInfo(info);
   scanner.info.camera = info;
   // Nach der Erlaubnis sind die Kamera-Namen bekannt
@@ -199,10 +207,11 @@ async function fillCameraSelect(activeId) {
   const sel = $('set-camera');
   const cams = await Camera.listCameras();
   sel.innerHTML = '';
+  const pref = pickDefaultCamera(cams);
   for (const c of cams) {
     const o = document.createElement('option');
     o.value = c.id;
-    o.textContent = c.label;
+    o.textContent = c === pref ? `${c.label} (Standard)` : c.label;
     if (c.id === (settings.camera || activeId)) o.selected = true;
     sel.appendChild(o);
   }

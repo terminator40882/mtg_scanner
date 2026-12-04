@@ -45,6 +45,8 @@ Zusätzlich gilt:
 
 Welches Backend aktiv ist, steht im Status oben links und unter ⚙ → Hardware.
 
+**Kamera:** Standard ist „camera2 2, facing back“ (so heißt sie in Chrome auf dem Oppo Find X9 Ultra), sonst die normale Rückkamera. Unter ⚙ → Kamera lässt sich jede andere wählen; diese Wahl wird gespeichert.
+
 **Tipps für das Handy:** Akku → Leistungsmodus „Hohe Leistung“, Energiesparmodus aus, Chrome aktuell halten, App über „Zum Startbildschirm hinzufügen“ installieren.
 
 ## Technik
@@ -53,6 +55,8 @@ Welches Backend aktiv ist, steht im Status oben links und unter ⚙ → Hardware
 - **Tracking**: OpenCV.js (ORB-Features + RANSAC-Homographie)
 - **Namensabgleich**: alle ~35.000 Kartennamen von [Scryfall](https://scryfall.com/docs/api/bulk-data), Fuzzy-Matching mit Trigramm-Index und gewichteter Levenshtein-Distanz (typische OCR-Verwechslungen wie `l/I/1` und `rn/m` kosten weniger)
 - **Titelerkennung**: Nur Zeilen, die frei stehen (Kartenrand darüber, Bild darunter), kommen als Titel in Frage. Regeltext und Flavor-Text werden so nicht als Karte gezählt. Karten, die auf dem Kopf liegen, werden um 180° gedreht gelesen.
+- **Typzeilen** („Creature — Goblin“) werden erkannt und nie als Kartenname gezählt. Das Vokabular (alle Untertypen) kommt aus den Scryfall-Daten.
+- **Tokens** werden nicht gezählt. Sie stehen nicht in der Namensliste, und ein Titel mit „Token …“-Typzeile darunter wird verworfen.
 - **Doppelseitige Karten** werden mit dem Namen der Vorderseite exportiert, Split-Karten mit vollem Namen (`Fire // Ice`).
 - Vite + vite-plugin-pwa (eigener Service Worker), Vanilla JS
 

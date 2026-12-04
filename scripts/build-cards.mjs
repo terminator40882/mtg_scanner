@@ -1,8 +1,11 @@
 // Baut public/data/cards.json aus Scryfalls "Oracle Cards"-Bulk-Daten.
 //
-// Format: { updated: ISO-Datum, cards: [[ausgabeName, alias1, alias2, ...], ...] }
+// Format: { updated, cards: [[ausgabeName, alias1, alias2, ...], ...], typeWords: {sub} }
 //  - ausgabeName: so, wie Moxfield die Karte im Plaintext-Export schreibt
 //  - aliasse: Namen, die physisch als Titel auf einer Kartenseite gedruckt sind
+//  - typeWords.sub: Untertypen (Wörter hinter dem Gedankenstrich der Typzeilen),
+//    damit die App Typzeilen nicht für Kartennamen hält (src/lib/typeline.js).
+//    Kartentypen/Supertypen sind dort fest hinterlegt.
 //
 // Nutzung: node scripts/build-cards.mjs [lokale-datei.jsonl(.gz)]
 import { createReadStream, createWriteStream, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -11,6 +14,7 @@ import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { typeWordsForCard } from '../src/lib/typeline.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = join(ROOT, 'public', 'data', 'cards.json');
@@ -55,21 +59,30 @@ async function main() {
   const input = await openInput(process.argv[2]);
   const rl = createInterface({ input, crlfDelay: Infinity });
   const byName = new Map();
+  const subCount = new Map();
+  const bump = (m, w) => m.set(w, (m.get(w) || 0) + 1);
   let lines = 0;
   for await (let line of rl) {
     line = line.trim();
     if (line.endsWith(',')) line = line.slice(0, -1);
     if (!line || line === '[' || line === ']') continue;
     lines++;
-    const entry = entryForCard(JSON.parse(line));
+    const card = JSON.parse(line);
+    // Typ-Wörter von allen Karten, auch Tokens (für "Token Creature — Goblin")
+    const tw = typeWordsForCard(card);
+    tw.sub.forEach((w) => bump(subCount, w));
+    const entry = entryForCard(card);
     if (!entry) continue;
     const prev = byName.get(entry[0]);
     byName.set(entry[0], prev ? [...new Set([...prev, ...entry])] : entry);
   }
   const cards = [...byName.values()].sort((a, b) => a[0].localeCompare(b[0]));
   mkdirSync(dirname(OUT), { recursive: true });
-  writeFileSync(OUT, JSON.stringify({ updated: new Date().toISOString(), cards }));
-  console.log(`${lines} Oracle-Einträge gelesen, ${cards.length} Karten nach ${OUT} geschrieben`);
+  // Einzelfälle (Un-Karten mit Fantasie-Typen) weglassen
+  const frequent = (m) => [...m].filter(([, c]) => c >= 2).map(([w]) => w).sort();
+  const typeWords = { sub: frequent(subCount) };
+  writeFileSync(OUT, JSON.stringify({ updated: new Date().toISOString(), cards, typeWords }));
+  console.log(`${lines} Oracle-Einträge gelesen, ${cards.length} Karten, ${typeWords.sub.length} Untertyp-Wörter nach ${OUT} geschrieben`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

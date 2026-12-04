@@ -1,9 +1,14 @@
 """Erzeugt Testvideos (.y4m) für Chromiums Fake-Kamera aus Scryfall-Kartenbildern.
 
-  spread.y4m: Kamerafahrt über 12 ausgelegte Karten (2x Lightning Bolt weit
-              auseinander, 2x Sol Ring nebeneinander, eine Karte auf dem Kopf)
+  spread.y4m: Kamerafahrt über 15 ausgelegte Karten (2x Lightning Bolt weit
+              auseinander, 2x Sol Ring nebeneinander, eine Karte auf dem Kopf,
+              ein Goblin-Token, Forest und Birds of Paradise)
   stack.y4m:  Karten werden nacheinander gezeigt und abgenommen, darunter
-              zweimal Lightning Bolt direkt hintereinander
+              zweimal Lightning Bolt direkt hintereinander und ein Goblin-Token
+
+Tokens ("token:Goblin") werden nicht gezählt. Birds of Paradise ("Creature —
+Bird") und Forest ("Basic Land — Forest") prüfen, dass die Typzeile nicht als
+Kartenname gelesen wird (früher: "Creature Bond").
 
 Die Kartenbilder werden zur Laufzeit von Scryfall geladen und nicht ins Repo
 eingecheckt. Nutzung: python tests/e2e/make_videos.py <ausgabe-ordner>
@@ -31,17 +36,36 @@ SPREAD = [
     "Brainstorm", "Ponder", "Sol Ring",
     "Dark Ritual", "Serra Angel", "Shivan Dragon",
     "Llanowar Elves", "Thoughtseize", "Lightning Bolt",
+    "Birds of Paradise", "token:Goblin", "Forest",
 ]
 UPSIDE_DOWN = {7}
-STACK = ["Counterspell", "Lightning Bolt", "Lightning Bolt", "Ponder", "Brainstorm"]
+STACK = ["Counterspell", "Lightning Bolt", "Lightning Bolt", "token:Goblin", "Ponder", "Birds of Paradise", "Brainstorm"]
+
+
+def is_token(name):
+    return name.startswith("token:")
+
+
+def expected(names):
+    counts = {}
+    for n in names:
+        if not is_token(n):  # Tokens zählt die App nicht
+            counts[n] = counts.get(n, 0) + 1
+    return counts
 
 
 def card_image(name):
     path = OUT / ("card-" + "".join(c for c in name if c.isalnum()) + ".jpg")
     if not path.exists():
-        q = urllib.parse.urlencode({"exact": name})
-        req = urllib.request.Request(f"https://api.scryfall.com/cards/named?{q}", headers=HEADERS)
-        data = json.load(urllib.request.urlopen(req))
+        if is_token(name):
+            # aktueller Token-Rahmen ("Token Creature — Goblin")
+            q = urllib.parse.urlencode({"q": f'!"{name[6:]}" t:token frame:2015 -is:fullart', "order": "released", "dir": "desc"})
+            req = urllib.request.Request(f"https://api.scryfall.com/cards/search?{q}", headers=HEADERS)
+            data = next(c for c in json.load(urllib.request.urlopen(req))["data"] if "image_uris" in c)
+        else:
+            q = urllib.parse.urlencode({"exact": name})
+            req = urllib.request.Request(f"https://api.scryfall.com/cards/named?{q}", headers=HEADERS)
+            data = json.load(urllib.request.urlopen(req))
         uris = data.get("image_uris") or data["card_faces"][0]["image_uris"]
         req = urllib.request.Request(uris["large"], headers=HEADERS)
         path.write_bytes(urllib.request.urlopen(req).read())
@@ -97,7 +121,8 @@ def make_spread():
     cw = 360
     ch = round(cw * 936 / 672)
     cols, sx, sy = 3, 430, 560
-    tw, th = 80 + cols * sx, 80 + 4 * sy
+    rows = math.ceil(len(SPREAD) / cols)
+    tw, th = 80 + cols * sx, 80 + rows * sy
     table = wood(tw, th, 1).convert("RGBA")
     random.seed(3)
     for i, name in enumerate(SPREAD):
@@ -114,7 +139,7 @@ def make_spread():
     path = []
     xs = [vw / 2 + 20, tw - vw / 2 - 20]
     y0, y1 = vh / 2 + 10, th - vh / 2 - 10
-    steps = 45
+    steps = round(45 * rows / 4)  # gleiche Schwenkgeschwindigkeit wie bei 4 Reihen
     for k, xc in enumerate(xs):
         ys = np.linspace(y0, y1, steps) if k % 2 == 0 else np.linspace(y1, y0, steps)
         for j, yc in enumerate(ys):
@@ -132,10 +157,8 @@ def make_spread():
         fr = table.transform((W, H), Image.AFFINE, (a, b, cx, d, e, cy), resample=Image.BILINEAR)
         frames.append(finish(fr, rng))
     write_y4m(OUT / "spread.y4m", frames)
-    counts = {}
-    for n in SPREAD:
-        counts[n] = counts.get(n, 0) + 1
-    (OUT / "spread.expected.json").write_text(json.dumps(counts, indent=1))
+    (OUT / "spread.expected.json").write_text(json.dumps(expected(SPREAD), indent=1))
+    (OUT / "spread.duration.json").write_text(json.dumps({"content_s": len(frames) / FPS, "total_s": len(frames) / FPS}))
     print("spread:", len(frames), "Frames,", len(frames) / FPS, "s")
 
 
@@ -171,10 +194,7 @@ def make_stack():
     for k in range(25):
         frames.append(finish(bg.copy(), rng))
     write_y4m(OUT / "stack.y4m", frames)
-    counts = {}
-    for n in STACK:
-        counts[n] = counts.get(n, 0) + 1
-    (OUT / "stack.expected.json").write_text(json.dumps(counts, indent=1))
+    (OUT / "stack.expected.json").write_text(json.dumps(expected(STACK), indent=1))
     (OUT / "stack.duration.json").write_text(json.dumps({"content_s": (len(frames) - 25) / FPS, "total_s": len(frames) / FPS}))
     print("stack:", len(frames), "Frames,", len(frames) / FPS, "s")
 

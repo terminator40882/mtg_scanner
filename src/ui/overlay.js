@@ -58,9 +58,12 @@ export class Overlay {
 
     // Debug: alle Textzeilen
     if (state.debugLines) {
-      g.strokeStyle = 'rgba(120,180,255,.6)';
       g.lineWidth = 1;
-      for (const r of state.debugLines) this.rotRect(g, r, P, m.s);
+      for (const r of state.debugLines) {
+        // Typzeilen orange, alle anderen Zeilen blau
+        g.strokeStyle = r.kind === 'type' ? 'rgba(255,160,60,.9)' : 'rgba(120,180,255,.6)';
+        this.rotRect(g, r, P, m.s);
+      }
     }
     // Kartenumrisse (OpenCV)
     if (state.quads?.length) {

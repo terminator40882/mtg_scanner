@@ -1,7 +1,8 @@
 // OCR-Worker: PP-OCRv5 (Detektion + Erkennung) über ONNX Runtime Web.
 // Backend-Reihenfolge (automatisch): WebNN (NPU) → WebGPU FP16 → WebGPU → WASM (alle Kerne).
 import { detInput, detSize, dbPostprocess, cropRect, bucketFor, recBatch, ctcDecode, REC_HEIGHT } from '../lib/ocr-core.js';
-import { selectTitleCandidates } from '../lib/titles.js';
+import { selectTitleCandidates, typeLineBelow } from '../lib/titles.js';
+import { TypeLineFilter, typeLineRead } from '../lib/typeline.js';
 import { CardMatcher, isKeywordLine, similarity, normalize } from '../lib/matcher.js';
 
 let ort = null;
@@ -9,6 +10,7 @@ let det = null; // {session, fixed: bool}
 let rec = null; // {sessions: Map(key -> session), fixed: bool, create(bucket)}
 let dict = null;
 let matcher = null;
+let typeFilter = null;
 let backend = null;
 let probeText = '';
 let base = './';
@@ -191,6 +193,7 @@ async function init(msg) {
   dict = await dictRes.json();
   const cards = await cardsRes.json();
   matcher = new CardMatcher(cards.cards);
+  typeFilter = new TypeLineFilter(cards.typeWords);
   const info = await initBackend(msg.backend, msg.detShape);
   post({
     type: 'ready',
@@ -258,26 +261,34 @@ async function processFrame(msg) {
 
   // Durchgang 1: normale Leserichtung
   const reads1 = await runRec(regions.map((r) => cropRect(r.img, r.local)));
-  const evalRead = (r) => {
+  // Typzeilen ("Creature — Goblin") sind keine Namen; merken, ob es ein Token ist
+  const typeLines = new Map(); // k -> {token}
+  const evalRead = (r, k) => {
     if (!r || r.conf < 0.6 || isKeywordLine(r.text)) return null;
+    const tl = typeLineRead(typeFilter, matcher, r.text);
+    if (tl) {
+      const prev = typeLines.get(k);
+      typeLines.set(k, { token: tl.token || !!prev?.token, conf: Math.max(r.conf, prev?.conf || 0) });
+      return null;
+    }
     const m = matcher.match(r.text);
     return m && m.accepted ? m : null;
   };
-  const m1 = reads1.map(evalRead);
-  // Durchgang 2: um 180° gedreht, nur wo nötig
-  const need = cand.map((_, k) => k).filter((k) => !m1[k] || reads1[k].conf < 0.85);
+  const m1 = reads1.map((r, k) => evalRead(r, k));
+  // Durchgang 2: um 180° gedreht, nur wo nötig (sicher gelesene Typzeilen nicht)
+  const need = cand.map((_, k) => k).filter((k) => (!m1[k] || reads1[k].conf < 0.85) && !(typeLines.get(k)?.conf >= 0.85));
   const reads2 = need.length ? await runRec(need.map((k) => cropRect(regions[k].img, regions[k].local, { flip: true }))) : [];
   const t4 = performance.now();
 
-  const detections = [];
+  let detections = [];
   cand.forEach((bi, k) => {
     let best = m1[k] ? { m: m1[k], r: reads1[k], flipped: false } : null;
     const j = need.indexOf(k);
     if (j >= 0) {
-      const m2 = evalRead(reads2[j]);
+      const m2 = evalRead(reads2[j], k);
       if (m2 && (!best || reads2[j].conf > best.r.conf)) best = { m: m2, r: reads2[j], flipped: true };
     }
-    if (!best) return;
+    if (!best || typeLines.has(k)) return;
     const b = boxes[bi];
     detections.push({
       name: best.m.name,
@@ -289,6 +300,18 @@ async function processFrame(msg) {
       rect: { cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: best.flipped ? b.angle + Math.PI : b.angle },
     });
   });
+  // Tokens ignorieren: Titel, unter dem auf derselben Karte eine Token-Typzeile
+  // steht ("Token Creature — Goblin"), wird verworfen
+  const tokenLines = [...typeLines].filter(([, v]) => v.token).map(([k]) => boxes[cand[k]]);
+  const tokens = [];
+  if (tokenLines.length) {
+    detections = detections.filter((d) => {
+      const isToken = tokenLines.some((line) => typeLineBelow(d.rect, line));
+      if (isToken) tokens.push(d.name);
+      return !isToken;
+    });
+  }
+  const typeIdx = new Set([...typeLines.keys()].map((k) => cand[k]));
   bitmap.close?.();
   post({
     type: 'result',
@@ -296,7 +319,8 @@ async function processFrame(msg) {
     t: msg.t,
     detections,
     lines: boxes.length,
-    debugLines: msg.debug ? boxes.map((b) => ({ cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: b.angle })) : null,
+    tokens,
+    debugLines: msg.debug ? boxes.map((b, i) => ({ cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: b.angle, kind: typeIdx.has(i) ? 'type' : null })) : null,
     candidates: cand.length,
     timings: { prep: t1 - t0, det: t2 - t1, post: t3 - t2, rec: t4 - t3, total: t4 - t0, recCount: cand.length + need.length },
     detShape: [dw, dh],

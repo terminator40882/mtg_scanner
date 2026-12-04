@@ -55,7 +55,9 @@ try {
       await page.click(scenario === 'stack' ? '#mode-stack' : '#mode-spread');
       await page.click('#btn-start');
       const t0 = Date.now();
-      const dur = scenario === 'stack' ? JSON.parse(readFileSync(join(dir, 'stack.duration.json'), 'utf8')).content_s + 3 : 19.6 * 1.6;
+      // Stapel: einmal durch; Ausbreiten: Video läuft ~1,6× (Schleife darf nichts doppelt zählen)
+      const d = JSON.parse(readFileSync(join(dir, `${scenario}.duration.json`), 'utf8'));
+      const dur = scenario === 'stack' ? d.content_s + 3 : d.total_s * 1.6;
       let i = 0;
       while ((Date.now() - t0) / 1000 < dur) {
         await page.waitForTimeout(2000);

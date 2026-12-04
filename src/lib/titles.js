@@ -56,3 +56,17 @@ export function selectTitleCandidates(boxes, { max = 40, minHeight = 7, minGap =
   out.sort((a, b) => b.prio - a.prio);
   return out.slice(0, max).map((o) => o.i);
 }
+
+// Liegt eine Zeile (z. B. eine Typzeile) auf derselben Karte unterhalb des
+// Titels? Gerechnet in Titel-Koordinaten (x entlang der Schrift, y nach unten;
+// bei einer Karte auf dem Kopf ist der Titelwinkel um π gedreht). Eine Karte
+// ist etwa 15 Titelhöhen hoch und 11 breit; die Typzeile liegt etwa 8–9
+// Titelhöhen unter dem Titel, bei Tokens mit großem Bild etwas tiefer.
+export function typeLineBelow(title, line) {
+  const dx = line.cx - title.cx, dy = line.cy - title.cy;
+  const c = Math.cos(title.angle), s = Math.sin(title.angle);
+  const u = dx * c + dy * s; // entlang der Schrift
+  const v = -dx * s + dy * c; // nach unten
+  const h = Math.max(title.h, 1);
+  return v >= 3 * h && v <= 14 * h && Math.abs(u) <= 7 * h;
+}
