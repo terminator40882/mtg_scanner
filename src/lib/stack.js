@@ -18,6 +18,16 @@
 // Danach muss derselbe Name erneut stabil gelesen werden, und zwar NACH dem
 // Ende der Bewegung. Ein anderer Name zählt sofort (nach Bestätigung).
 //
+// Absicherungen:
+//  - Ein anderer Name ohne erkannten Wechsel braucht eine Lesung mehr, ohne
+//    dass dazwischen die gezählte Karte gelesen wurde (Fehllesung "A B A").
+//    Die zuvor gezählte Karte (eben weggezogen, liegt noch im Bild) zählt
+//    ohne Wechsel gar nicht.
+//  - Ein einzelner starker Ausschlag, nach dem derselbe Titel an derselben
+//    Stelle steht, war Geraderücken, kein Wechsel.
+//  - Fall (b) braucht Bewegung nach Kompensation oder ein scharfes Bild ohne
+//    Titel: Fehlt der Titel nur in verwackelten Bildern, war es Unschärfe.
+//
 // Zeiten: t der OCR-Lesung und t der Bewegungsmessung beziehen sich auf den
 // Aufnahmezeitpunkt des Kamerabilds. Die Ergebnisse kommen aber zeitversetzt
 // an (OCR ist langsamer). Deshalb wird die Bewegung kurz gepuffert und nach
@@ -40,7 +50,9 @@ export class StackCounter {
   reset() {
     this.state = 'armed';
     this.current = null; // zuletzt gezählter Name
+    this.previous = null; // davor gezählter Name
     this.countT = 0; // Aufnahmezeit der Lesung, die gezählt hat
+    this.countRect = null; // Lage des gezählten Titels
     this.reads = []; // [{name, t, rect}]
     this.lastSeen = 0;
     this.lastT = 0;
@@ -51,19 +63,23 @@ export class StackCounter {
   }
 
   resetChange() {
-    this.motionSinceCount = 0;
+    this.motionSinceCount = 0; // stärkste Bewegung seit der Zählung (kompensiert, sonst roh)
+    this.residualSinceCount = 0; // ... nur kompensiert
     this.changeHits = [];
     this.changeSeen = false;
+    this.changeKind = null; // 'single' | 'double' | 'absence'
+    this.sharpMiss = false; // Titel fehlte in einem scharfen Bild
   }
 
   // Bewegungsmaß vom Vision-Worker.
   // residual: Bildänderung nach Herausrechnen der Kamerabewegung (null, wenn
   //           das Tracking für dieses Bild nicht geklappt hat)
   // raw:      unkompensierte Bildänderung (Ersatz, wenn residual fehlt)
-  onMotion(residual, t = this.lastT, raw = residual) {
+  // blurry:   Bild verwackelt (deutlich unschärfer als zuletzt üblich)
+  onMotion(residual, t = this.lastT, raw = residual, blurry = false) {
     const value = residual ?? raw ?? 0;
     if (value >= this.opts.motionThreshold) this.lastMotionT = Math.max(this.lastMotionT, t);
-    this.motionHist.push({ t, residual, value });
+    this.motionHist.push({ t, residual, value, blurry });
     if (this.motionHist.length > 64) this.motionHist.shift();
     if (this.state === 'counted' && t > this.countT) this.applyMotion(t, residual, value);
     this.updateChange();
@@ -71,19 +87,28 @@ export class StackCounter {
 
   applyMotion(t, residual, value) {
     this.motionSinceCount = Math.max(this.motionSinceCount, value);
+    if (residual != null) this.residualSinceCount = Math.max(this.residualSinceCount, residual);
     const { changeThreshold, changeWindow } = this.opts;
     // Nur die kompensierte Messung darf einen Wechsel auslösen
     if (residual == null || residual < changeThreshold) return;
     this.changeHits = this.changeHits.filter((x) => t - x <= changeWindow);
     this.changeHits.push(t);
-    if (residual >= 2 * changeThreshold || this.changeHits.length >= 2) this.changeSeen = true;
+    if (this.changeHits.length >= 2) this.see('double');
+    else if (residual >= 2 * changeThreshold) this.see('single');
+  }
+
+  see(kind) {
+    if (this.changeSeen && this.changeKind !== 'single') return;
+    this.changeSeen = true;
+    this.changeKind = kind;
   }
 
   updateChange() {
-    if (this.state !== 'counted' || this.changeSeen) return;
-    if (this.absentSince !== null && this.lastT - this.lastSeen >= this.opts.absenceMs && this.motionSinceCount >= this.opts.motionThreshold) {
-      this.changeSeen = true;
-    }
+    if (this.state !== 'counted' || (this.changeSeen && this.changeKind !== 'single')) return;
+    if (this.absentSince === null || this.lastT - this.lastSeen < this.opts.absenceMs) return;
+    const o = this.opts;
+    // Bewegung nach Kompensation, oder Rohbewegung und ein scharfes Bild in der Zeit ohne Titel
+    if (this.residualSinceCount >= o.motionThreshold || (this.motionSinceCount >= o.motionThreshold && this.sharpMiss)) this.see('absence');
   }
 
   // Ergebnis eines OCR-Frames. detection: {name, rect?} oder null (kein Titel).
@@ -95,29 +120,50 @@ export class StackCounter {
       if (name === this.current) {
         this.lastSeen = t;
         if (!this.changeSeen) this.absentSince = null;
-      } else if (this.absentSince === null) {
-        this.absentSince = t;
+      } else {
+        if (this.absentSince === null) this.absentSince = t;
+        // Bewegungsmessung zum selben Bild: war es scharf?
+        const m = this.motionHist.filter((x) => x.t <= t).at(-1);
+        if (m && !m.blurry) this.sharpMiss = true;
       }
       this.updateChange();
     }
     if (!name) return null;
-    this.reads.push({ name, t, rect: detection.rect || null });
+    const rect = detection.rect || null;
+    this.reads.push({ name, t, rect });
     this.reads = this.reads.filter((r) => t - r.t <= this.opts.confirmWindow);
 
-    const mayCount = this.state === 'armed' || name !== this.current || this.changeSeen;
+    const counted = this.state === 'counted';
+    const mayCount = !counted || name !== this.current || this.changeSeen;
     if (!mayCount) return null;
+    // Ohne erkannten Wechsel: die eben weggezogene Karte zählt nicht noch einmal
+    if (counted && !this.changeSeen && name === this.previous) return null;
     let same = this.reads.filter((r) => r.name === name);
-    // Gleicher Name: Bestätigung muss nach dem Ende der Bewegung liegen
-    if (this.state === 'counted' && name === this.current) same = same.filter((r) => r.t > this.lastMotionT);
-    if (same.length < this.opts.confirmReads) return null;
-    if (!consistent(same.slice(-this.opts.confirmReads))) return null;
-    this.count(name, t);
+    let need = this.opts.confirmReads;
+    if (counted && name === this.current) {
+      // Gleicher Name: Bestätigung muss nach dem Ende der Bewegung liegen
+      same = same.filter((r) => r.t > this.lastMotionT);
+      // Nur ein Ausschlag und der Titel steht noch da: Karte geradegerückt
+      if (this.changeKind === 'single' && t > this.lastMotionT && rect && this.countRect && consistent([{ rect: this.countRect }, { rect }])) {
+        this.resetChange();
+        return null;
+      }
+    } else if (counted && !this.changeSeen) {
+      // Anderer Name ohne Wechsel: eine Lesung mehr, alle nach der letzten der gezählten Karte
+      same = same.filter((r) => r.t > this.lastSeen);
+      need++;
+    }
+    if (same.length < need) return null;
+    if (!consistent(same.slice(-need))) return null;
+    this.count(name, t, rect);
     return name;
   }
 
-  count(name, t) {
+  count(name, t, rect = null) {
     this.state = 'counted';
+    if (this.current !== name) this.previous = this.current;
     this.current = name;
+    this.countRect = rect;
     this.countT = t;
     this.lastSeen = t;
     this.absentSince = null;

@@ -204,13 +204,17 @@ export class Scanner {
   }
 
   ocrAllowed() {
-    if (this.mode !== 'spread') return true;
-    // Unscharfe Frames überspringen (Bewegungsunschärfe)
+    // Ausbreiten: unscharfe Frames überspringen (Bewegungsunschärfe)
+    return this.mode !== 'spread' || !this.blurry();
+  }
+
+  // Letztes Bild deutlich unschärfer als zuletzt üblich
+  blurry() {
     const last = this.sharpHist[this.sharpHist.length - 1];
-    if (last === undefined) return true;
+    if (last === undefined) return false;
     const sorted = this.sharpHist.slice().sort((a, b) => a - b);
     const median = sorted[Math.floor(sorted.length / 2)];
-    return last >= median * 0.45;
+    return last < median * 0.45;
   }
 
   // Stapel: nur den sichtbaren Bildausschnitt auswerten (großzügig um den Rahmen)
@@ -253,7 +257,7 @@ export class Scanner {
       this.ui.hint(empty ? 'Hier fehlt Struktur – Kamera wieder über die Karten führen' : this.resets.length >= 2 ? 'Langsamer bewegen' : blurry ? 'Unscharf – ruhiger halten' : null);
       if (this.debug && (m.reset || m.lost || m.lowTexture)) console.debug(`spread track #${m.id} ${m.reset ? 'NEU' : m.lost ? 'leer' : m.H ? 'ok' : 'fehlt'} Punkte=${m.features} Schwelle=${m.threshold} Segmente=${this.spread.segmentCount}`);
     } else {
-      this.stack.onMotion(m.residual, m.ts, m.motion);
+      this.stack.onMotion(m.residual, m.ts, m.motion, this.blurry());
       if (this.debug) console.debug(`stack motion t=${Math.round(m.ts)} res=${(m.residual ?? -1).toFixed(1)} raw=${m.motion.toFixed(1)} H=${!!m.H}`);
       this.ui.hint(null);
     }

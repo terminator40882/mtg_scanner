@@ -120,3 +120,67 @@ describe('StackCounter – Robustheit', () => {
     expect(n).toBe(1);
   });
 });
+
+// Härtetests: Bilder alle 200 ms; je Bild [Name|null, {rect, res, raw, blurry}]
+describe('StackCounter – Härtetests', () => {
+  const at = (cx, cy = 100, h = 40) => ({ cx, cy, w: 300, h, angle: 0 });
+  function play(events, opts) {
+    const s = new StackCounter(opts);
+    const out = [];
+    let t = 0;
+    for (const [name, m = {}] of events) {
+      t += 200;
+      const res = 'res' in m ? m.res : 0;
+      s.onMotion(res, t, m.raw ?? res ?? 0, !!m.blurry);
+      const c = s.onFrame(t, name ? { name, rect: m.rect ?? at(200) } : null);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+
+  it('Fehllesung A–B–A ohne Wechsel: B zählt nicht, A nicht doppelt', () => {
+    const ev = [...rep(4, ['Counterspell']), ['Counterspell Ward'], ['Counterspell Ward'], ...rep(4, ['Counterspell'])];
+    expect(play(ev)).toEqual(['Counterspell']);
+  });
+
+  it('echter Wechsel A → B → A (mit Bewegung) zählt dreimal', () => {
+    const swap = [[null, { res: 30 }], [null, { res: 30 }]];
+    const ev = [...rep(3, ['Opt']), ...swap, ...rep(3, ['Ponder']), ...swap, ...rep(3, ['Opt'])];
+    expect(play(ev)).toEqual(['Opt', 'Ponder', 'Opt']);
+  });
+
+  it('Unschärfe: Tracking weg, starke Rohbewegung, Titel fehlt nur in verwackelten Bildern', () => {
+    const shake = rep(3, [null, { res: null, raw: 40, blurry: true }]);
+    const ev = [...rep(4, ['Sol Ring']), ...shake, ...rep(4, ['Sol Ring']), ...shake, ...rep(4, ['Sol Ring'])];
+    expect(play(ev)).toEqual(['Sol Ring']);
+  });
+
+  it('Hand nimmt die Karte (Tracking weg, Bild ohne Titel scharf): zählt erneut', () => {
+    const hand = [[null, { res: null, raw: 40 }], [null, { res: null, raw: 35 }], [null, { res: null, raw: 2 }]];
+    expect(play([...rep(4, ['Sol Ring']), ...hand, ...rep(4, ['Sol Ring'])])).toEqual(['Sol Ring', 'Sol Ring']);
+  });
+
+  it('Karte geradegerückt (ein starker Ausschlag, Titel bleibt an seiner Stelle): zählt nicht', () => {
+    const ev = [...rep(4, ['Ponder']), ['Ponder', { res: 35 }], ...rep(5, ['Ponder', { rect: at(206, 102) }])];
+    expect(play(ev)).toEqual(['Ponder']);
+  });
+
+  it('gleiche Karte darunter, schnell weggezogen (ein Ausschlag), darunter liegt sie versetzt: zählt', () => {
+    const ev = [...rep(4, ['Ponder']), ['Ponder', { res: 35 }], ...rep(4, ['Ponder', { rect: at(300, 120) }])];
+    expect(play(ev)).toEqual(['Ponder', 'Ponder']);
+  });
+
+  it('weggezogene Karte wird nach der nächsten noch einmal gelesen: zählt nicht erneut', () => {
+    const swap = [[null, { res: 30 }], [null, { res: 30 }]];
+    // Opt wird zur Seite gezogen, Ponder liegt oben; Opt rutscht kurz wieder in den Rahmen
+    const ev = [...rep(3, ['Opt']), ...swap, ...rep(3, ['Ponder']), ...rep(4, ['Opt', { rect: at(320, 140) }]), ...rep(2, ['Ponder'])];
+    expect(play(ev)).toEqual(['Opt', 'Ponder']);
+  });
+
+  it('bisherige Fälle bleiben: gleiche Karte darunter (anhaltendes Wegziehen), sanfter Wechsel', () => {
+    const under = [...rep(4, ['Lightning Bolt']), ['Lightning Bolt', { res: 30 }], ['Lightning Bolt', { res: 25 }], ['Lightning Bolt', { res: 2 }], ...rep(3, ['Lightning Bolt'])];
+    expect(play(under)).toEqual(['Lightning Bolt', 'Lightning Bolt']);
+    const smooth = [...rep(3, ['Counterspell']), ...rep(3, ['Brainstorm']), ...rep(3, ['Ponder'])];
+    expect(play(smooth)).toEqual(['Counterspell', 'Brainstorm', 'Ponder']);
+  });
+});
