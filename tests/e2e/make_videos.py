@@ -10,6 +10,14 @@
   spread-blank.y4m: dasselbe auf völlig einfarbigem Untergrund (nur Rauschen):
                     in der Lücke findet das Tracking garantiert keine Punkte
 
+  spread-text.y4m:  15 Karten, auf denen (außer im Titel) ein Kartenname steht:
+                    Regeltext ("Flash", "Lifelink"), Zuschreibung ("—Urza"),
+                    Typzeile ("Basic Land — Forest", "Ninja"), Split, MDFC
+  spread-dense.y4m: Karten berühren sich, 4 gleiche Forest in einer Reihe, ein
+                    Playset; Kamera zoomt und ist gekippt (Perspektive)
+  stack-hard.y4m:   Stapel mit gefährdeten Namen; Karte wird geradegerückt,
+                    eine Karte beim Wegziehen kurz angehalten, zweimal Forest
+
 Tokens ("token:Goblin") werden nicht gezählt. Birds of Paradise ("Creature —
 Bird") und Forest ("Basic Land — Forest") prüfen, dass die Typzeile nicht als
 Kartenname gelesen wird (früher: "Creature Bond").
@@ -274,6 +282,161 @@ def make_stack():
     print("stack:", len(frames), "Frames,", len(frames) / FPS, "s")
 
 
+SPREAD_TEXT = [
+    "Teferi's Wavecaster|m21|327", "Forest|m20|280", "Child of Night|m19|89",
+    "Omniscience|fdn|161", "Sol Ring|cmm|703", "Worship|8ed|57",
+    "Island|m19|265", "Lord of Atlantis", "Ninja of the Deep Hours|c18|95",
+    "Forest|zen|249", "Phantasmal Bear|a25|69", "Ifnir Deadlands|hou|179",
+    "Flaring Pain|jud|89", "Fire // Ice|apc|128", "Valakut Awakening|znr|174",
+]
+# 4 Spalten, Karten berühren sich; Reihe 2: vier gleiche Forest
+SPREAD_DENSE = [
+    "Lightning Bolt", "Counterspell", "Lightning Bolt", "Ponder",
+    "Forest", "Forest", "Forest", "Forest",
+    "Lightning Bolt", "Sol Ring", "Brainstorm", "Lightning Bolt",
+]
+STACK_HARD = ["Teferi's Wavecaster|m21|327", "Forest|m20|280", "Forest|m20|280", "Child of Night|m19|89", "Worship|8ed|57", "Island|m19|265", "Flaring Pain|jud|89"]
+NUDGE = {1}  # diese Karte wird nach der Hälfte der Zeit ruckartig geradegerückt
+PAUSE = {3}  # diese Karte wird beim Wegziehen auf halbem Weg kurz angehalten
+
+
+def table_of(names, cols, sx, sy, cw, bg, seed, jitter=8, rot=5, pad=0):
+    # pad: zusätzlicher leerer Tisch rundherum (für Zoom und Kippung)
+    ch = round(cw * 936 / 672)
+    rows = math.ceil(len(names) / cols)
+    tw, th = 80 + (cols - 1) * sx + cw + 40 + 2 * pad, 80 + (rows - 1) * sy + ch + 40 + 2 * pad
+    table = bg(tw, th, seed).convert("RGBA")
+    random.seed(seed)
+    for i, name in enumerate(names):
+        img = rounded(card_image(name).resize((cw, ch), Image.LANCZOS), 18)
+        img = img.rotate(random.uniform(-rot, rot), expand=True, resample=Image.BICUBIC)
+        x = pad + 60 + (i % cols) * sx + random.randint(-jitter, jitter) - (img.width - cw) // 2
+        y = pad + 50 + (i // cols) * sy + random.randint(-jitter, jitter) - (img.height - ch) // 2
+        table.alpha_composite(img, (x, y))
+    return table.convert("RGB")
+
+
+def camera_frame_p(table, xc, yc, ang, vw, rng, tilt=0.0):
+    # wie camera_frame, dazu Perspektive: Kamera um die waagerechte Achse
+    # gekippt (oben weiter weg); tilt ~ Perspektivterm je Ausgabepixel
+    s = vw / W
+    c, si = math.cos(ang) * s, math.sin(ang) * s
+    # Ausgabe (x, y) relativ zur Bildmitte -> Tisch
+    g = tilt
+    # x' = (a x + b y + c) / (g y + 1) mit Bezug auf die Bildmitte
+    a, b, d, e = c, -si, si, c
+    cx0, cy0 = W / 2, H / 2
+    # Koeffizienten für PIL (Ausgabepixel -> Eingabepixel), Nenner 1 + g*(y - H/2)
+    den0 = 1 - g * cy0
+    coeffs = (
+        a, b + xc * g, xc * den0 - a * cx0 - b * cy0,
+        d, e + yc * g, yc * den0 - d * cx0 - e * cy0,
+        0, g,
+    )
+    coeffs = tuple(v / den0 for v in coeffs[:6]) + (0, g / den0)
+    return finish(table.transform((W, H), Image.PERSPECTIVE, coeffs, resample=Image.BILINEAR), rng)
+
+
+def snake_path(tw, th, vw, vh, step=30, row=None):
+    xs = np.arange(vw / 2 + 20, tw - vw / 2 - 20 + 1, step)
+    if len(xs) == 0:
+        xs = np.array([tw / 2])
+    row = row or vh * 0.55
+    ys = np.arange(vh / 2 + 10, th - vh / 2 - 10 + 1, row)
+    if len(ys) == 0 or ys[-1] < th - vh / 2 - 10 - 1:
+        ys = np.append(ys, max(vh / 2 + 10, th - vh / 2 - 10))
+    path = []
+    for k, y in enumerate(ys):
+        line = xs if k % 2 == 0 else xs[::-1]
+        if path:  # Übergang zur nächsten Reihe
+            py = path[-1][1]
+            for t in np.linspace(0, 1, 8)[1:-1]:
+                path.append((line[0], py + (y - py) * t))
+        path.extend((x, y) for x in line)
+    return path
+
+
+def save_video(name, frames, names, content=None):
+    write_y4m(OUT / f"{name}.y4m", frames)
+    (OUT / f"{name}.expected.json").write_text(json.dumps(expected(names), indent=1))
+    content = len(frames) if content is None else content
+    (OUT / f"{name}.duration.json").write_text(json.dumps({"content_s": content / FPS, "total_s": len(frames) / FPS}))
+    print(f"{name}:", len(frames), "Frames,", len(frames) / FPS, "s")
+
+
+def make_spread_text():
+    rng = np.random.default_rng(11)
+    table = table_of(SPREAD_TEXT, 3, 430, 560, 360, felt, 12)
+    table.save(OUT / "spread-text-table.jpg", quality=85)
+    vw, vh = 900, 1600
+    # langsam (wie spread.y4m): jede Karte bekommt mehrere OCR-Durchgänge
+    path = snake_path(table.width, table.height, vw, vh, step=12, row=vh * 0.4)
+    frames = [camera_frame(table, x, y, 0.03 * math.sin(j / 6), vw, rng) for j, (x, y) in enumerate(path)]
+    save_video("spread-text", frames, SPREAD_TEXT)
+
+
+def make_spread_dense():
+    rng = np.random.default_rng(13)
+    cw = 300
+    ch = round(cw * 936 / 672)
+    pad = 400
+    table = table_of(SPREAD_DENSE, 4, cw + 4, ch + 4, cw, wood, 14, jitter=2, rot=1.5, pad=pad)
+    table.save(OUT / "spread-dense-table.jpg", quality=85)
+    # Schlange über die Kartenmitten der ersten und letzten Spalte, je eine
+    # Fahrt auf Höhe der Reihengrenzen 1/2 und 2/3
+    x0, x1 = pad + 60 + cw / 2, pad + 60 + 3 * (cw + 4) + cw / 2
+    ya, yb = pad + 50 + ch, pad + 50 + 2 * (ch + 4)
+    xs = np.arange(x0, x1 + 1, 20.0)
+    path = [(x, ya) for x in xs] + [(x1, ya + (yb - ya) * t) for t in np.linspace(0, 1, 8)[1:-1]] + [(x, yb) for x in xs[::-1]]
+    path += [(x0, yb + (ya - yb) * t) for t in np.linspace(0, 1, 8)[1:-1]]
+    frames = []
+    for j, (x, y) in enumerate(path):
+        # Zoom zwischen 430 und 760 Tischpixeln Bildbreite (Nahaufnahme: 1–2
+        # Karten), Kippung der Kamera schwankt
+        vw = 595 + 165 * math.sin(j / 11)
+        tilt = 0.00025 * math.sin(j / 17 + 1)
+        frames.append(camera_frame_p(table, x, y, 0.04 * math.sin(j / 9), vw, rng, tilt))
+    save_video("spread-dense", frames, SPREAD_DENSE)
+
+
+def make_stack_hard():
+    rng = np.random.default_rng(17)
+    bg = felt(W, H, 19)
+    cw = 540
+    ch = round(cw * 936 / 672)
+    x0, y0 = (W - cw) // 2, (H - ch) // 2 - 30
+    frames = []
+    hold, swap = 18, 6
+    for idx, name in enumerate(STACK_HARD):
+        card = rounded(card_image(name).resize((cw, ch), Image.LANCZOS), 24)
+        for k in range(hold):
+            fr = bg.copy().convert("RGBA")
+            # Geraderücken: ab der Hälfte liegt die Karte 30 px versetzt und leicht gedreht
+            if idx in NUDGE and k >= hold // 2:
+                img, dx, dy = card.rotate(3, expand=True, resample=Image.BICUBIC), 30, 14
+            else:
+                img, dx, dy = card, 0, 0
+            fr.alpha_composite(img, (x0 + dx + int(rng.integers(-3, 4)), y0 + dy + int(rng.integers(-3, 4))))
+            frames.append(finish(fr.convert("RGB"), rng))
+        nxt = STACK_HARD[idx + 1] if idx + 1 < len(STACK_HARD) else None
+        nxt_img = rounded(card_image(nxt).resize((cw, ch), Image.LANCZOS), 24) if nxt else None
+        ts = [(k + 1) / (swap + 1) for k in range(swap)]
+        if idx in PAUSE:  # auf halbem Weg 1,2 s anhalten (Hand bleibt im Bild)
+            ts = ts[:3] + [ts[2]] * 6 + ts[3:]
+        for t in ts:
+            fr = bg.copy().convert("RGBA")
+            if nxt_img:
+                fr.alpha_composite(nxt_img, (x0, y0))
+            fr.alpha_composite(card.rotate(-12 * t, expand=True), (x0 + int(t * 700), y0 - int(t * 80)))
+            d = ImageDraw.Draw(fr)
+            hx, hy = x0 + int(t * 700) + 120, y0 + 200
+            d.ellipse([hx - 160, hy - 220, hx + 160, hy + 260], fill=(214, 170, 140, 255))
+            frames.append(finish(fr.convert("RGB").filter(ImageFilter.GaussianBlur(2.5)), rng))
+    for k in range(25):
+        frames.append(finish(bg.copy(), rng))
+    save_video("stack-hard", frames, STACK_HARD, content=len(frames) - 25)
+
+
 # Titel-Benchmark: Karten, auf denen (außer im Titel) ein Kartenname steht
 TITLE_CARDS = [
     "Omniscience|fdn|161",  # Flavor: —Jace Beleren
@@ -366,6 +529,9 @@ if __name__ == "__main__":
         "spread-gap": lambda: make_spread_gap("spread-gap", 2.5),
         "spread-blank": lambda: make_spread_gap("spread-blank", 0.0),
         "titles": make_titles,
+        "spread-text": make_spread_text,
+        "spread-dense": make_spread_dense,
+        "stack-hard": make_stack_hard,
     }
     for key, job in jobs.items():
         if not only or key in only:

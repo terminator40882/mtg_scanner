@@ -58,6 +58,8 @@ Welches Backend aktiv ist, steht im Status oben links und unter ⚙ → Hardware
 - **Namensabgleich**: alle ~35.000 Kartennamen von [Scryfall](https://scryfall.com/docs/api/bulk-data), Fuzzy-Matching mit Trigramm-Index und gewichteter Levenshtein-Distanz (typische OCR-Verwechslungen wie `l/I/1` und `rn/m` kosten weniger)
 - **Titelerkennung**: Nur Zeilen, die frei stehen (Kartenrand darüber, Bild darunter), kommen als Titel in Frage. Regeltext und Flavor-Text werden so nicht als Karte gezählt. Karten, die auf dem Kopf liegen, werden um 180° gedreht gelesen.
 - **Typzeilen** („Creature — Goblin“) werden erkannt und nie als Kartenname gezählt. Das Vokabular (alle Untertypen) kommt aus den Scryfall-Daten.
+- **Kartennamen im Kartentext**: Viele Namen stehen auch woanders auf Karten, etwa im Regeltext („Flash“, „Lifelink“), in Erinnerungstexten („Island“), in der Typzeile („Basic Land — Forest“, „Ninja“) oder als Flavor-Zuschreibung („—Jace Beleren“). Solche Namen (gut 1.200, aus den Scryfall-Daten bestimmt) zählen nur mit **Lage-Nachweis**: Darunter steht die Typzeile mit dem Kartenbild dazwischen, oder der Titel gehört zu einem Fächer, dessen unterste Karte den Nachweis hat. Ohne Nachweis bestätigen sie nur eine schon gezählte Karte. Zuschreibungen („—Urza“), Kosten-Zeilen („Flashback {R}“, „Equip 2“), Zeilen mit Satzende und Teile längerer Zeilen gelten nie als Titel. Zerteilt erkannte Titel („Flaring“ | „Pain“) werden zusammengesetzt.
+- **Vanguard-, Ebenen- und Komplott-Karten** stehen nicht im Abgleich der Kamera (ihre Namen wie „Urza“ oder „Llanowar“ tauchen ständig in Flavor-Texten auf). Sie lassen sich in der Liste von Hand hinzufügen.
 - **Tokens** werden nicht gezählt. Sie stehen nicht in der Namensliste, und ein Titel mit „Token …“-Typzeile darunter wird verworfen.
 - **Doppelseitige Karten** werden mit dem Namen der Vorderseite exportiert, Split-Karten mit vollem Namen (`Fire // Ice`).
 - Vite + vite-plugin-pwa (eigener Service Worker), Vanilla JS
@@ -102,8 +104,14 @@ node tests/e2e/run.mjs stack tests/e2e/.cache
 node tests/e2e/run.mjs spread tests/e2e/.cache
 node tests/e2e/run.mjs spread-gap tests/e2e/.cache   # zwei Gruppen, leerer Filz dazwischen
 node tests/e2e/run.mjs spread-blank tests/e2e/.cache # dasselbe auf völlig glatter Fläche
+node tests/e2e/run.mjs spread-text tests/e2e/.cache  # Kartennamen in Regeltext, Typzeile, Flavor
+node tests/e2e/run.mjs spread-dense tests/e2e/.cache # Karten berühren sich, Zoom, gekippte Kamera
+node tests/e2e/run.mjs stack-hard tests/e2e/.cache   # Stapel: Geraderücken, Pause beim Wegziehen
 node tests/e2e/run.mjs list                        # Bedienung der Liste (ohne Video)
+node tests/e2e/titles.mjs tests/e2e/.cache         # Titel-Benchmark: 79 Standbilder, echte OCR
 ```
+
+Der **Titel-Benchmark** schickt Standbilder echter Drucke direkt an den OCR-Worker. Er meldet je Bild falsch erkannte Namen (Name liegt nicht im Bild oder wird öfter erkannt, als er daliegt) und verpasste Karten. Die Bilder entstehen mit `python tests/e2e/make_videos.py tests/e2e/.cache titles`. Die Simulationstests in `tests/spread.test.js` („Härtetests“) und `tests/stack.test.js` decken Drift, Tracking-Sprünge, Zoom, Perspektive, Lesefehler und die Stapel-Sonderfälle ab.
 
 Der Test läuft headless auf der CPU (`BACKEND=webgpu` erzwingt WebGPU, falls vorhanden). Mit `TRACE=trace.log` werden die Debug-Ausgaben (Lesungen, Bewegungsmaße) in eine Datei geschrieben.
 
@@ -120,5 +128,7 @@ Der Workflow läuft zusätzlich jede Woche, damit neue Karten-Sets in der Namens
 - Die Erkennung hängt von Licht und Schärfe ab. Foils spiegeln stark, Licht von der Seite hilft.
 - Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein. Kleine Abweichungen korrigiert sie laufend über bekannte Karten. Für eine große Neuausrichtung braucht sie mindestens drei eindeutige Karten im Bild (Name nur einmal vorhanden, keine Standardländer). Reihen aus gleichen Karten, etwa Playsets in Spalten oder Länder, werden so nicht versehentlich aufeinandergelegt.
 - **Einfarbiger Untergrund** (Filz, Tischdecke, glatter Tisch): Zwischen den Karten findet die Kamera kaum Punkte zur Orientierung. Bei wenig Struktur wird das Tracking empfindlicher. Auf einer völlig leeren Fläche hält die App die letzte Position fest und zeigt „Hier fehlt Struktur“. Kommt die Kamera an dieselbe Stelle zurück, geht es nahtlos weiter. Erreicht sie eine neue Kartengruppe, ordnet die App sie über bekannte Karten ein. Passt die Gruppe nicht dazu, zählt sie die Gruppe für sich. Eine Karte mit einem schon bekannten Namen zählt dann zusätzlich, wenn ihre Nachbarn zeigen, dass sie woanders liegt („zwei verschiedene Karten liegen nicht am selben Platz“). Am zuverlässigsten ist eine Spielmatte oder ein gemusterter Untergrund. Grenzfall: Zwei völlig gleiche Gruppen weit auseinander auf leerer Fläche lassen sich nicht unterscheiden. Dann die Gruppen näher zusammenlegen oder nacheinander scannen („Neue Auslage“).
+- **Allerweltsnamen** (Standardländer, Schlüsselwörter wie „Flash“) zählen erst, wenn außer dem Titel auch die Typzeile im Bild ist (bzw. bei aufgefächerten Karten die unterste Karte ganz). Bei einer Nahaufnahme nur der Titelleiste werden sie nicht gezählt.
+- Im Stapel-Modus zählt eine Karte nicht doppelt, wenn sie nur geradegerückt wird, die Erkennung kurz eine andere Karte liest oder die eben weggezogene Karte noch im Bild ist. Verwackelte Bilder allein lösen keinen Kartenwechsel aus.
 - Die Liste lässt sich immer von Hand korrigieren.
 - Kartendaten von Scryfall. Magic: The Gathering ist eine Marke von Wizards of the Coast. Diese App steht in keiner Verbindung zu Wizards of the Coast, Scryfall oder Moxfield.

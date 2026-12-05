@@ -220,9 +220,9 @@ export function visibleShare(P, c) {
 // keine Punkte ("leer", kein neues Bezugsbild). Das erste Bild mit Karten
 // knüpft ans letzte Bezugsbild an, wenn es dieselbe Stelle zeigt, sonst
 // beginnt ein neues Segment.
-export function simulateGaps(cards, path, { seed = 1, detectProb = 0.7, ocrEvery = 6, latency = 6 } = {}) {
+export function simulateGaps(cards, path, { seed = 1, detectProb = 0.7, ocrEvery = 6, latency = 6, Counter = SpreadCounter } = {}) {
   const r = rng(seed);
-  const sc = new SpreadCounter();
+  const sc = new Counter();
   let ref = null; // {id, P, cards}
   let lost = false;
   const pending = [];

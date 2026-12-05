@@ -1,6 +1,6 @@
 // E2E-Test mit Chromiums Fake-Kamera.
 // Voraussetzungen: npm run build, Testvideos (python tests/e2e/make_videos.py <ordner>)
-// Nutzung: node tests/e2e/run.mjs [spread|spread-gap|spread-blank|stack|list|smoke] [video-ordner]
+// Nutzung: node tests/e2e/run.mjs [spread|spread-gap|spread-blank|spread-text|spread-dense|stack|stack-hard|list|smoke] [video-ordner]
 //   spread-gap/-blank: zwei Gruppen mit leerer Fläche dazwischen (Filz bzw. einfarbig)
 //   list: Bedienung der Kartenliste (Mehrfachauswahl, Tastatur, Touch), ohne Video
 import { createRequire } from 'node:module';
@@ -55,14 +55,14 @@ try {
     await page.waitForSelector('#btn-start:not([disabled])', { timeout: 180000 });
     console.log('Status:', await page.textContent('#load-text'));
     if (scenario !== 'smoke') {
-      await page.click(scenario === 'stack' ? '#mode-stack' : '#mode-spread');
+      await page.click(scenario.startsWith('stack') ? '#mode-stack' : '#mode-spread');
       await page.click('#btn-start');
       const t0 = Date.now();
       // Stapel: einmal durch; Ausbreiten: Video läuft ~3× hin und her (Schleifen
       // und Tracking-Sprünge am Videoende dürfen nichts doppelt zählen);
       // Lücken-Videos: 2× (viermal über die leere Fläche)
       const d = JSON.parse(readFileSync(join(dir, `${scenario}.duration.json`), 'utf8'));
-      const dur = scenario === 'stack' ? d.content_s + 3 : scenario === 'spread' ? d.total_s * 3 : d.total_s * 2;
+      const dur = scenario.startsWith('stack') ? d.content_s + 3 : scenario === 'spread' ? d.total_s * 3 : d.total_s * 2;
       const pauseAt = scenario === 'spread' ? dur * 0.4 : Infinity;
       let pauseFail = null;
       let i = 0;

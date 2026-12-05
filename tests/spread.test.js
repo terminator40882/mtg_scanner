@@ -163,6 +163,21 @@ describe('SpreadCounter', () => {
     }
   });
 
+  it('leere Fläche, wenige Lesungen: Gruppe B sammelt ihre Lesungen über alle Anfahrten', () => {
+    // nur 45 % der Titel gelesen; jede Anfahrt von B beginnt ein neues Segment.
+    // Vorher 6/30 exakt (Lesungen auf Bruchstücke verteilt), jetzt 27/30
+    const A = ['Sol Ring', 'Ponder', 'Counterspell', 'Forest', 'Brainstorm', 'Lightning Bolt'];
+    const B = ['Dark Ritual', 'Lightning Bolt', 'Serra Angel', 'Sol Ring', 'Thoughtseize', 'Forest'];
+    const cards = [...group(A, 0), ...group(B, 950)];
+    let ok = 0;
+    for (let seed = 1; seed <= 10; seed++) {
+      const got = counts(simulateGaps(cards, gapPath(cards, seed), { seed, detectProb: 0.45 }));
+      for (const n of Object.keys(got)) expect(got[n]).toBeLessThanOrEqual(expected(cards)[n]);
+      if (JSON.stringify(got) === JSON.stringify(expected(cards))) ok++;
+    }
+    expect(ok).toBeGreaterThanOrEqual(8);
+  });
+
   it('zwei identische Gruppen über eine leere Fläche: nie zu viel', () => {
     // nicht unterscheidbar, ob dieselbe Gruppe zweimal oder zwei Gruppen
     const cards = [...group(GROUP_A, 0), ...group(GROUP_A, 950)];

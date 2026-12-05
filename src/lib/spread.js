@@ -645,7 +645,9 @@ export class SpreadCounter {
     // einmalige Lesungen können Lesefehler sein: nur mehrfach gelesene
     // Karten vergleichen (s. counts)
     if (a.hits < this.opts.distinctHits) return false;
-    const twins = world.filter((b) => b.name === a.name && b.hits >= this.opts.distinctHits);
+    // Gegenstücke: alle gezählten Weltkarten des Namens (auch einmal gelesene;
+    // sie zählen ja schon)
+    const twins = world.filter((b) => b.name === a.name);
     const others = segList.filter((q) => q !== a);
     if (!twins.length || !others.length) return false;
     for (const b of twins) {
@@ -657,10 +659,36 @@ export class SpreadCounter {
     return true;
   }
 
+  // Segment in die Welt einfügen; passt es dort nicht, mit einem älteren
+  // nicht eingefügten Segment vereinigen, das dieselben Karten zeigt (z. B.
+  // eine Gruppe jenseits einer leeren Fläche, mehrmals angefahren): So
+  // sammeln sich deren Lesungen, statt sich auf Bruchstücke zu verteilen.
   tryRelocalize(seg) {
-    const segInst = this.instances.filter((i) => i.seg === seg && i.confirmed);
+    const confirmed = (t) => this.instances.filter((i) => i.seg === t && i.confirmed);
+    const segInst = confirmed(seg);
+    if (segInst.length < this.opts.relocalizeMin) return false;
     const world = this.instances.filter((i) => this.segments.get(i.seg)?.merged && i.confirmed);
-    if (segInst.length < this.opts.relocalizeMin || !world.length) return false;
+    const S = world.length ? this.fitSegment(segInst, world) : null;
+    if (S) {
+      this.mergeSegment(seg, S);
+      return true;
+    }
+    const loose = [...this.segments.keys()].filter((t) => t !== seg && t < seg && !this.segments.get(t).merged);
+    for (const t of loose.sort((a, b) => confirmed(b).length - confirmed(a).length)) {
+      const target = confirmed(t);
+      if (target.length < this.opts.relocalizeMin) continue;
+      const L = this.fitSegment(segInst, target);
+      if (!L) continue;
+      this.mergeSegment(seg, L, t);
+      return true;
+    }
+    return false;
+  }
+
+  // Ähnlichkeitstransformation, die die Instanzen segInst auf gleichnamige
+  // Instanzen in world legt, oder null (zu wenig Paare, Maßstab oder Drehung
+  // unpassend, oder eine Karte landet auf einer anderen)
+  fitSegment(segInst, world) {
     const src = [], dst = [], names = [], ratios = [], turns = [];
     const nameCount = (list, n) => list.filter((i) => i.name === n).length;
     let ambiguous = false;
@@ -675,35 +703,38 @@ export class SpreadCounter {
           turns.push(ta === null || tb === null ? null : tb - ta);
           if (nameCount(segInst, a.name) > 1 || nameCount(world, a.name) > 1) ambiguous = true;
         }
-    if (src.length < this.opts.relocalizeMin) return false;
+    if (src.length < this.opts.relocalizeMin) return null;
     const unit = world.reduce((s, i) => s + i.unit, 0) / world.length;
     const r = ransacSimilarity(src, dst, { threshold: 0.4 * unit });
-    if (!r) return false;
+    if (!r) return null;
     const inl = r.inliers;
     const distinct = new Set(inl.map((k) => names[k]));
     // Bei doppelten Namen braucht es mehr Bestätigung (sonst falsche Zuordnung möglich)
     const need = ambiguous ? this.opts.relocalizeMin + 1 : this.opts.relocalizeMin;
-    if (inl.length < need || distinct.size < this.opts.relocalizeMin) return false;
+    if (inl.length < need || distinct.size < this.opts.relocalizeMin) return null;
     // Aus zwei Punktpaaren passt immer eine Transformation: Maßstab und
     // Drehung müssen deshalb zu den Kartengrößen und Leserichtungen passen
     const scale = Math.hypot(r.matrix[0], r.matrix[3]);
     const expect = inl.reduce((s, k) => s + ratios[k], 0) / inl.length;
-    if (Math.abs(scale - expect) / expect > this.opts.relocalizeScaleTol) return false;
+    if (Math.abs(scale - expect) / expect > this.opts.relocalizeScaleTol) return null;
     const t = inl.map((k) => turns[k]).filter((x) => x !== null);
     if (t.length) {
       const turn = Math.atan2(t.reduce((s, x) => s + Math.sin(x), 0), t.reduce((s, x) => s + Math.cos(x), 0));
-      if (Math.abs(wrap(Math.atan2(r.matrix[3], r.matrix[0]) - turn)) > this.opts.relocalizeAngleTol) return false;
+      if (Math.abs(wrap(Math.atan2(r.matrix[3], r.matrix[0]) - turn)) > this.opts.relocalizeAngleTol) return null;
     }
     // Keine Karte darf dabei auf einer anderen landen
-    if (this.conflicts(r.matrix, segInst, world)) return false;
-    this.mergeSegment(seg, r.matrix);
-    return true;
+    if (this.conflicts(r.matrix, segInst, world)) return null;
+    return r.matrix;
   }
 
-  mergeSegment(seg, S) {
+  // Segment seg mit S in das Segment into übernehmen (0: Welt)
+  mergeSegment(seg, S, into = 0) {
     const segInfo = this.segments.get(seg);
-    segInfo.merged = true;
-    segInfo.toWorld = S;
+    if (into === 0) {
+      segInfo.merged = true;
+      segInfo.toWorld = S;
+    }
+    const inTarget = (i) => (into === 0 ? this.segments.get(i.seg)?.merged : i.seg === into);
     const scale = Math.hypot(S[0], S[3]);
     const rot = Math.atan2(S[3], S[0]);
     const moving = this.instances.filter((i) => i.seg === seg);
@@ -712,7 +743,7 @@ export class SpreadCounter {
       const [x, y] = applyH(S, inst.x, inst.y);
       rotateTheta(inst, rot);
       const d = { name: inst.name, alias: [...inst.aliases][0], x, y, unit: inst.unit * scale, score: inst.bestScore, conf: 1 };
-      const worldSame = this.instances.filter((i) => this.segments.get(i.seg)?.merged && i.name === inst.name);
+      const worldSame = this.instances.filter((i) => inTarget(i) && i.name === inst.name);
       const target = worldSame
         .map((i) => [Math.hypot(i.x - x, i.y - y), i])
         .filter(([dist, i]) => dist < this.radiusFor(i, d))
@@ -720,19 +751,19 @@ export class SpreadCounter {
       if (target) {
         this.absorb(target, inst);
       } else {
-        Object.assign(inst, { x, y, unit: inst.unit * scale, seg: 0 });
+        Object.assign(inst, { x, y, unit: inst.unit * scale, seg: into });
         this.instances.push(inst);
       }
     }
-    // Frames dieses Segments in Weltkoordinaten umrechnen
+    // Frames dieses Segments in die Koordinaten des Ziels umrechnen
     for (const fr of this.frames.values()) {
       if (fr.seg === seg) {
         fr.W = matMul(S, fr.W);
-        fr.seg = 0;
+        fr.seg = into;
       }
     }
-    if (this.prevTrack?.seg === seg) this.prevTrack = { seg: 0, c: this.prevTrack.c.map((p) => applyH(S, ...p)), W: matMul(S, this.prevTrack.W) };
-    if (this.shock?.seg === seg) this.shock = { ...this.shock, seg: 0, a: matMul(S, this.shock.a), b: matMul(S, this.shock.b) };
+    if (this.prevTrack?.seg === seg) this.prevTrack = { seg: into, c: this.prevTrack.c.map((p) => applyH(S, ...p)), W: matMul(S, this.prevTrack.W) };
+    if (this.shock?.seg === seg) this.shock = { ...this.shock, seg: into, a: matMul(S, this.shock.a), b: matMul(S, this.shock.b) };
     // Instanzen in Segment 0 normalisieren
     for (const i of this.instances) if (this.segments.get(i.seg)?.merged) i.seg = 0;
     this.segments.delete(seg);
@@ -763,7 +794,7 @@ export class SpreadCounter {
     for (const list of loose.values())
       for (const [n, c] of countBy(list)) {
         let best = Math.max(out.get(n) || 0, c);
-        const w = world.filter((b) => b.name === n && b.hits >= this.opts.distinctHits).length;
+        const w = world.filter((b) => b.name === n).length;
         if (w) best = Math.max(best, w + list.filter((a) => a.name === n && this.provenDistinct(a, list, world)).length);
         out.set(n, best);
       }
