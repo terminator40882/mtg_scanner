@@ -286,9 +286,13 @@ export class Scanner {
       rect: { cx: d.rect.cx * k, cy: d.rect.cy * k, w: d.rect.w * k, h: d.rect.h * k, angle: d.rect.angle },
     }));
     if (this.debug && dets.length) console.debug(`spread read #${m.id} ` + dets.map((d) => `${d.name} "${d.text}" x=${Math.round(d.rect.cx)} w=${Math.round(d.rect.w)}`).join(' | '));
-    if (globalThis.__SPREAD_TRACE) console.debug('SPREAD-D ' + JSON.stringify({ id: m.id, dets }));
-    const r = this.spread.onDetections(m.id, dets);
+    // alle Textzeilen: Wo eine bekannte Karte liegen müsste, aber keine Zeile
+    // ist, liegt sie nicht (mehr) (Drift oder verschobene Karte)
+    const view = m.lineBoxes && vw ? { lines: m.lineBoxes.map(([x, y, h]) => [x * k, y * k, h * k]), width: vw * k, height: vh * k } : null;
+    if (globalThis.__SPREAD_TRACE) console.debug('SPREAD-D ' + JSON.stringify({ id: m.id, dets, view, fragments: m.fragments || 0 }));
+    const r = this.spread.onDetections(m.id, dets, view);
     if (!r.used) return;
+    if (r.drift && this.debug) console.debug(`spread: ${r.drift === 'drift' ? 'Drift korrigiert' : 'Karte verschoben'} (#${m.id})`);
     if (r.relocalized && this.debug) console.debug(`spread: neu ausgerichtet (${this.spread.stats.merged} Phantome verschmolzen)`);
     const added = this.collection.setLayer(this.spread.counts());
     for (const name of added) {
@@ -342,7 +346,11 @@ export class Scanner {
       stackHint: this.stack.status.state === 'counted' ? 'Gezählt – Karte abnehmen' : this.stack.status.state === 'ready-again' ? 'Bereit für die nächste Karte' : 'Karte in den Rahmen legen',
     };
     if (this.mode === 'spread' && this.lastTrackId !== null) {
-      state.instances = this.spread.visibleInstances(this.lastTrackId).map((i) => ({ ...i, x: i.x / this.k, y: i.y / this.k }));
+      // Karten, an deren Stelle wiederholt nichts liegt, nicht anzeigen (Geister)
+      state.instances = this.spread
+        .visibleInstances(this.lastTrackId)
+        .filter((i) => !i.stale)
+        .map((i) => ({ ...i, x: i.x / this.k, y: i.y / this.k }));
     }
     this.overlay.draw(state);
   }

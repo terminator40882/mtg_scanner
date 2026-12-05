@@ -70,3 +70,80 @@ export function typeLineBelow(title, line) {
   const h = Math.max(title.h, 1);
   return v >= 3 * h && v <= 14 * h && Math.abs(u) <= 7 * h;
 }
+
+// Boxen vor `rect` auf derselben Textzeile (in Leserichtung von rect; bei
+// einer gedreht gelesenen Karte ist der Winkel schon um π gedreht), die
+// nächste zuerst. Typzeilen werden von der Detektion gern geteilt: am
+// Gedankenstrich ("Basic Land" | "— Island") oder an einem Manasymbol
+// (Full-Art-Länder: "Basic Land  💧  Island"). maxGap in Zeilenhöhen.
+// Liefert Indizes in `boxes`.
+export function sameLineBoxesBefore(boxes, rect, { maxGap = 12 } = {}) {
+  const ux = Math.cos(rect.angle), uy = Math.sin(rect.angle);
+  const h = Math.max(rect.h, 1);
+  const out = [];
+  for (let j = 0; j < boxes.length; j++) {
+    const o = boxes[j];
+    const dx = o.cx - rect.cx, dy = o.cy - rect.cy;
+    if (Math.hypot(dx, dy) < 0.25 * h) continue; // die Box selbst
+    if (o.h < 0.7 * h || o.h > 1.4 * h) continue;
+    if (angleDiff(o.angle, rect.angle) > 0.15) continue;
+    const along = dx * ux + dy * uy;
+    const perp = -dx * uy + dy * ux;
+    if (Math.abs(perp) > 0.5 * h || along >= 0) continue;
+    // Lücke zwischen dem Ende von o und dem Anfang von rect
+    const gap = (-rect.w / 2 - (along + o.w / 2)) / h;
+    if (gap < -0.3 || gap > maxGap) continue;
+    out.push([gap, j]);
+  }
+  return out.sort((a, b) => a[0] - b[0]).map(([, j]) => j);
+}
+
+// Nächste Box davor auf derselben Zeile oder -1
+export function sameLineBefore(boxes, rect, opts) {
+  return sameLineBoxesBefore(boxes, rect, opts)[0] ?? -1;
+}
+
+// Zusammenfassung der Lesungen der Boxen davor (nächste zuerst): Ein
+// Kartenname (Titel der Nachbarkarte) beendet die Suche, sonst zählt eine
+// Typzeile irgendwo davor (dazwischen evtl. ein Manasymbol als Müll).
+export function predecessorKind(kinds) {
+  for (const k of kinds) if (k === 'name' || k === 'type') return k;
+  return kinds.length ? 'other' : null;
+}
+
+// Welche Erkennungen sind in Wahrheit das hintere Stück einer Typzeile
+// ("Basic Land — Island" → "Island", "Land — Urza's Mine" → "Urza's Mine")?
+// dets: [{name, rect, pred}], pred = Lesung der Box davor auf derselben Zeile:
+// 'type' (Typzeile, z. B. "Basic Land —"), 'name' (Titel einer Nachbarkarte),
+// 'other' (unlesbar/Müll) oder null (keine Box davor).
+//  (a) Davor steht eine Typzeile.
+//  (b) Darüber steht derselbe Name als Titel im Typzeilen-Abstand, und das
+//      Stück beginnt deutlich weiter rechts als der Titel (Titel stehen
+//      linksbündig; aufgefächerte gleiche Karten haben bündige Titel).
+// Liefert die Menge der Indizes, die keine Titel sind.
+export function typeLineFragments(dets, { minIndent = 2.5 } = {}) {
+  const out = new Set();
+  dets.forEach((d, i) => {
+    if (d.pred === 'type') {
+      out.add(i);
+      return;
+    }
+    if (d.pred === 'name') return;
+    for (let j = 0; j < dets.length; j++) {
+      const t = dets[j];
+      if (j === i || t.name !== d.name || out.has(j)) continue;
+      // in Titel-Koordinaten (wie typeLineBelow), aber am linken Rand gemessen:
+      // das Stück einer Typzeile steht weit rechts in der Zeile
+      const h = Math.max(t.rect.h, 1);
+      const c = Math.cos(t.rect.angle), s = Math.sin(t.rect.angle);
+      const dx = d.rect.cx - t.rect.cx, dy = d.rect.cy - t.rect.cy;
+      const v = (-dx * s + dy * c) / h;
+      const indent = (dx * c + dy * s - d.rect.w / 2 + t.rect.w / 2) / h;
+      if (v >= 3 && v <= 14 && indent >= minIndent && indent <= 11) {
+        out.add(i);
+        return;
+      }
+    }
+  });
+  return out;
+}

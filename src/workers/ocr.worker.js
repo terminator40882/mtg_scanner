@@ -1,7 +1,7 @@
 // OCR-Worker: PP-OCRv5 (Detektion + Erkennung) über ONNX Runtime Web.
 // Backend-Reihenfolge (automatisch): WebNN (NPU) → WebGPU FP16 → WebGPU → WASM (alle Kerne).
 import { detInput, detSize, dbPostprocess, cropRect, bucketFor, recBatch, ctcDecode, REC_HEIGHT } from '../lib/ocr-core.js';
-import { selectTitleCandidates, typeLineBelow } from '../lib/titles.js';
+import { selectTitleCandidates, typeLineBelow, sameLineBoxesBefore, predecessorKind, typeLineFragments } from '../lib/titles.js';
 import { TypeLineFilter, typeLineRead } from '../lib/typeline.js';
 import { CardMatcher, isKeywordLine, similarity, normalize } from '../lib/matcher.js';
 
@@ -274,6 +274,12 @@ async function processFrame(msg) {
     const m = matcher.match(r.text);
     return m && m.accepted ? m : null;
   };
+  // Lesung der Box vor einer Erkennung: Typzeile, Kartenname oder nichts davon
+  const readKind = (r) => {
+    if (!r || r.conf < 0.5) return 'other';
+    if (typeFilter.classify(r.text) || typeLineRead(typeFilter, matcher, r.text)) return 'type';
+    return matcher.match(r.text)?.accepted ? 'name' : 'other';
+  };
   const m1 = reads1.map((r, k) => evalRead(r, k));
   // Durchgang 2: um 180° gedreht, nur wo nötig (sicher gelesene Typzeilen nicht)
   const need = cand.map((_, k) => k).filter((k) => (!m1[k] || reads1[k].conf < 0.85) && !(typeLines.get(k)?.conf >= 0.85));
@@ -281,6 +287,7 @@ async function processFrame(msg) {
   const t4 = performance.now();
 
   let detections = [];
+  const candKind = []; // k -> 'type' | 'name' | 'other' (für die Typzeilen-Stücke)
   cand.forEach((bi, k) => {
     let best = m1[k] ? { m: m1[k], r: reads1[k], flipped: false } : null;
     const j = need.indexOf(k);
@@ -288,6 +295,7 @@ async function processFrame(msg) {
       const m2 = evalRead(reads2[j], k);
       if (m2 && (!best || reads2[j].conf > best.r.conf)) best = { m: m2, r: reads2[j], flipped: true };
     }
+    candKind[k] = typeLines.has(k) ? 'type' : best ? 'name' : 'other';
     if (!best || typeLines.has(k)) return;
     const b = boxes[bi];
     detections.push({
@@ -297,9 +305,52 @@ async function processFrame(msg) {
       score: best.m.score,
       conf: best.r.conf,
       flipped: best.flipped,
+      box: bi,
       rect: { cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: best.flipped ? b.angle + Math.PI : b.angle },
     });
   });
+  // Typzeilen werden gern geteilt: am Gedankenstrich ("Basic Land" | "— Island")
+  // oder an einem Manasymbol (Full-Art-Länder). Das hintere Stück ist dann ein
+  // exakter Kartenname und stünde als zweite Karte in der Liste. Deshalb die
+  // Boxen davor auf derselben Zeile ansehen (und lesen, falls sie noch keine
+  // Kandidaten waren).
+  const typeIdx = new Set([...typeLines.keys()].map((k) => cand[k]));
+  let fragments = 0;
+  let extraReads = 0;
+  if (detections.length) {
+    const candOf = new Map(cand.map((bi, k) => [bi, k]));
+    // bis zu drei Boxen davor (nächste zuerst), nur bei Namen, die das Ende
+    // einer Typzeile sein können (sonst kostet das Lesen nur Zeit)
+    const before = detections.map((d) => (typeFilter.isSubtypeName(d.name) ? sameLineBoxesBefore(boxes, d.rect).slice(0, 3) : []));
+    const kindOf = new Map(); // Box -> 'type' | 'name' | 'other'
+    for (const list of before) for (const j of list) if (candOf.has(j)) kindOf.set(j, candKind[candOf.get(j)]);
+    const extra = [];
+    const flip = new Map();
+    before.forEach((list, i) => {
+      for (const j of list)
+        if (!kindOf.has(j) && !flip.has(j) && extra.length < 8) {
+          extra.push(j);
+          flip.set(j, detections[i].flipped); // in der Leserichtung der Erkennung lesen
+        }
+    });
+    if (extra.length) {
+      const regs = extra.map((j) => readRegion(bitmap, boxes[j]));
+      const reads = await runRec(regs.map((r, n) => cropRect(r.img, r.local, { flip: flip.get(extra[n]) })));
+      extraReads = reads.length;
+      extra.forEach((j, n) => {
+        const kd = readKind(reads[n]);
+        kindOf.set(j, kd);
+        if (kd === 'type') typeIdx.add(j);
+      });
+    }
+    const kinds = before.map((list) => predecessorKind(list.filter((j) => kindOf.has(j)).map((j) => kindOf.get(j))));
+    const drop = typeLineFragments(detections.map((d, i) => ({ name: d.name, rect: d.rect, pred: kinds[i] })));
+    if (drop.size) {
+      fragments = drop.size;
+      detections.forEach((d, i) => drop.has(i) && typeIdx.add(d.box));
+      detections = detections.filter((_, i) => !drop.has(i));
+    }
+  }
   // Tokens ignorieren: Titel, unter dem auf derselben Karte eine Token-Typzeile
   // steht ("Token Creature — Goblin"), wird verworfen
   const tokenLines = [...typeLines].filter(([, v]) => v.token).map(([k]) => boxes[cand[k]]);
@@ -311,7 +362,7 @@ async function processFrame(msg) {
       return !isToken;
     });
   }
-  const typeIdx = new Set([...typeLines.keys()].map((k) => cand[k]));
+  for (const d of detections) delete d.box;
   bitmap.close?.();
   post({
     type: 'result',
@@ -319,10 +370,14 @@ async function processFrame(msg) {
     t: msg.t,
     detections,
     lines: boxes.length,
+    // alle Textzeilen (Mitte, Höhe): Wo eine bekannte Karte liegen müsste, aber
+    // keine Zeile ist, liegt sie nicht (mehr) – Hinweis auf Drift
+    lineBoxes: boxes.map((b) => [Math.round(b.cx), Math.round(b.cy), Math.round(b.h * 10) / 10]),
     tokens,
+    fragments,
     debugLines: msg.debug ? boxes.map((b, i) => ({ cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: b.angle, kind: typeIdx.has(i) ? 'type' : null })) : null,
     candidates: cand.length,
-    timings: { prep: t1 - t0, det: t2 - t1, post: t3 - t2, rec: t4 - t3, total: t4 - t0, recCount: cand.length + need.length },
+    timings: { prep: t1 - t0, det: t2 - t1, post: t3 - t2, rec: t4 - t3, total: performance.now() - t0, recCount: cand.length + need.length + extraReads },
     detShape: [dw, dh],
   });
 }

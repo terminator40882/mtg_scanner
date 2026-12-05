@@ -1,8 +1,13 @@
 // E2E-Test mit Chromiums Fake-Kamera.
 // Voraussetzungen: npm run build, Testvideos (python tests/e2e/make_videos.py <ordner>)
-// Nutzung: node tests/e2e/run.mjs [spread|spread-gap|spread-blank|stack|list|smoke] [video-ordner]
+// Nutzung: node tests/e2e/run.mjs [spread|spread-gap|spread-blank|lands|spread-close|stack|list|smoke|<eigenes>] [video-ordner]
 //   spread-gap/-blank: zwei Gruppen mit leerer Fläche dazwischen (Filz bzw. einfarbig)
+//   lands: Standardländer (Typzeile darf nicht als Karte zählen)
+//   spread-close: Nahaufnahme, immer nur eine Karte im Bild (Drift)
 //   list: Bedienung der Kartenliste (Mehrfachauswahl, Tastatur, Touch), ohne Video
+//   <eigenes>: beliebiges <name>.y4m + <name>.expected.json im Ordner (z. B. ein
+//   umgewandeltes Handyvideo, s. docs/TESTPLAN.md); beginnt der Name mit
+//   "stack", läuft der Stapel-Modus, sonst Ausbreiten
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -27,6 +32,20 @@ await new Promise((r) => {
 
 const video = scenario === 'smoke' || scenario === 'list' ? null : join(dir, `${scenario}.y4m`);
 if (video && !existsSync(video)) throw new Error(`Video fehlt: ${video}`);
+const stackMode = scenario.startsWith('stack');
+
+// Dauer: aus <name>.duration.json oder aus Kopf und Größe des y4m-Videos
+function duration() {
+  const f = join(dir, `${scenario}.duration.json`);
+  if (existsSync(f)) return JSON.parse(readFileSync(f, 'utf8'));
+  const buf = readFileSync(video);
+  const head = buf.subarray(0, buf.indexOf(10)).toString();
+  const w = Number(/ W(\d+)/.exec(head)[1]), h = Number(/ H(\d+)/.exec(head)[1]);
+  const [num, den] = / F(\d+):(\d+)/.exec(head).slice(1).map(Number);
+  const frames = Math.floor((buf.length - head.length - 1) / (6 + (w * h * 3) / 2));
+  const s = (frames * den) / num;
+  return { content_s: s, total_s: s };
+}
 const args = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--enable-unsafe-webgpu', '--autoplay-policy=no-user-gesture-required'];
 if (video) args.push(`--use-file-for-fake-video-capture=${video}`);
 const browser = await chromium.launch({ args });
@@ -55,14 +74,14 @@ try {
     await page.waitForSelector('#btn-start:not([disabled])', { timeout: 180000 });
     console.log('Status:', await page.textContent('#load-text'));
     if (scenario !== 'smoke') {
-      await page.click(scenario === 'stack' ? '#mode-stack' : '#mode-spread');
+      await page.click(stackMode ? '#mode-stack' : '#mode-spread');
       await page.click('#btn-start');
       const t0 = Date.now();
       // Stapel: einmal durch; Ausbreiten: Video läuft ~3× hin und her (Schleifen
       // und Tracking-Sprünge am Videoende dürfen nichts doppelt zählen);
       // Lücken-Videos: 2× (viermal über die leere Fläche)
-      const d = JSON.parse(readFileSync(join(dir, `${scenario}.duration.json`), 'utf8'));
-      const dur = scenario === 'stack' ? d.content_s + 3 : scenario === 'spread' ? d.total_s * 3 : d.total_s * 2;
+      const d = duration();
+      const dur = stackMode ? d.content_s + 3 : scenario === 'spread' ? d.total_s * 3 : d.total_s * 2;
       const pauseAt = scenario === 'spread' ? dur * 0.4 : Infinity;
       let pauseFail = null;
       let i = 0;
@@ -84,7 +103,7 @@ try {
         console.log(`${((Date.now() - t0) / 1000).toFixed(0)}s  ${counter}  |  ${status}`);
         if (i++ % 3 === 0) await page.screenshot({ path: join(shots, `${scenario}-${String(i).padStart(2, '0')}.png`) });
       }
-      if (scenario.startsWith('spread')) await page.click('#btn-undo'); // "Neue Auslage" = übernehmen
+      if (!stackMode) await page.click('#btn-undo'); // "Neue Auslage" = übernehmen
       await page.click('#btn-list');
       const text = await page.textContent('#export-preview');
       await page.screenshot({ path: join(shots, `${scenario}-list.png`) });
