@@ -57,7 +57,7 @@ Welches Backend aktiv ist, steht im Status oben links und unter ⚙ → Hardware
 - **Tracking**: OpenCV.js (ORB-Features + RANSAC-Homographie)
 - **Namensabgleich**: alle ~35.000 Kartennamen von [Scryfall](https://scryfall.com/docs/api/bulk-data), Fuzzy-Matching mit Trigramm-Index und gewichteter Levenshtein-Distanz (typische OCR-Verwechslungen wie `l/I/1` und `rn/m` kosten weniger)
 - **Titelerkennung**: Nur Zeilen, die frei stehen (Kartenrand darüber, Bild darunter), kommen als Titel in Frage. Regeltext und Flavor-Text werden so nicht als Karte gezählt. Karten, die auf dem Kopf liegen, werden um 180° gedreht gelesen.
-- **Typzeilen** („Creature — Goblin“) werden erkannt und nie als Kartenname gezählt. Das Vokabular (alle Untertypen) kommt aus den Scryfall-Daten.
+- **Typzeilen** („Creature — Goblin“) werden erkannt und nie als Kartenname gezählt. Das Vokabular (alle Untertypen) kommt aus den Scryfall-Daten. Wird eine Typzeile in Stücke geteilt („Basic Land“ | „— Island“, bei Full-Art-Ländern auch durch ein Manasymbol), prüft die App die Zeile davor. So zählt das „Island“ der Typzeile nicht als zweite Island.
 - **Tokens** werden nicht gezählt. Sie stehen nicht in der Namensliste, und ein Titel mit „Token …“-Typzeile darunter wird verworfen.
 - **Doppelseitige Karten** werden mit dem Namen der Vorderseite exportiert, Split-Karten mit vollem Namen (`Fire // Ice`).
 - Vite + vite-plugin-pwa (eigener Service Worker), Vanilla JS
@@ -102,8 +102,12 @@ node tests/e2e/run.mjs stack tests/e2e/.cache
 node tests/e2e/run.mjs spread tests/e2e/.cache
 node tests/e2e/run.mjs spread-gap tests/e2e/.cache   # zwei Gruppen, leerer Filz dazwischen
 node tests/e2e/run.mjs spread-blank tests/e2e/.cache # dasselbe auf völlig glatter Fläche
+node tests/e2e/run.mjs lands tests/e2e/.cache        # Standardländer: Typzeile zählt nicht als Karte
+node tests/e2e/run.mjs spread-close tests/e2e/.cache # Nahaufnahme, immer nur eine Karte im Bild
 node tests/e2e/run.mjs list                        # Bedienung der Liste (ohne Video)
 ```
+
+Der **Testplan** für schwierige Bedingungen (Licht, Sleeves, Spielmatten, Kartenrahmen, Bewegung) und wie man echte Handyvideos als Test einspielt, steht in [docs/TESTPLAN.md](docs/TESTPLAN.md).
 
 Der Test läuft headless auf der CPU (`BACKEND=webgpu` erzwingt WebGPU, falls vorhanden). Mit `TRACE=trace.log` werden die Debug-Ausgaben (Lesungen, Bewegungsmaße) in eine Datei geschrieben.
 
@@ -118,7 +122,7 @@ Der Workflow läuft zusätzlich jede Woche, damit neue Karten-Sets in der Namens
 ## Hinweise
 
 - Die Erkennung hängt von Licht und Schärfe ab. Foils spiegeln stark, Licht von der Seite hilft.
-- Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein. Kleine Abweichungen korrigiert sie laufend über bekannte Karten. Für eine große Neuausrichtung braucht sie mindestens drei eindeutige Karten im Bild (Name nur einmal vorhanden, keine Standardländer). Reihen aus gleichen Karten, etwa Playsets in Spalten oder Länder, werden so nicht versehentlich aufeinandergelegt.
+- Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein. Kleine Abweichungen korrigiert sie laufend über bekannte Karten, bei Nahaufnahmen auch über eine einzelne. Liegt eine bekannte Karte laut Kameraposition mitten im Bild, aber dort ist keine Schrift, hat sich die Position verschätzt oder die Karte wurde verschoben. Taucht daneben eine Karte gleichen Namens auf, ist es dieselbe: Sie zählt nicht neu, und die Markierung springt an die richtige Stelle. Markierungen an Stellen, an denen sichtbar nichts liegt, blendet die App aus. Für eine große Neuausrichtung braucht sie mindestens drei eindeutige Karten im Bild (Name nur einmal vorhanden, keine Standardländer). Reihen aus gleichen Karten, etwa Playsets in Spalten oder Länder, werden so nicht versehentlich aufeinandergelegt.
 - **Einfarbiger Untergrund** (Filz, Tischdecke, glatter Tisch): Zwischen den Karten findet die Kamera kaum Punkte zur Orientierung. Bei wenig Struktur wird das Tracking empfindlicher. Auf einer völlig leeren Fläche hält die App die letzte Position fest und zeigt „Hier fehlt Struktur“. Kommt die Kamera an dieselbe Stelle zurück, geht es nahtlos weiter. Erreicht sie eine neue Kartengruppe, ordnet die App sie über bekannte Karten ein. Passt die Gruppe nicht dazu, zählt sie die Gruppe für sich. Eine Karte mit einem schon bekannten Namen zählt dann zusätzlich, wenn ihre Nachbarn zeigen, dass sie woanders liegt („zwei verschiedene Karten liegen nicht am selben Platz“). Am zuverlässigsten ist eine Spielmatte oder ein gemusterter Untergrund. Grenzfall: Zwei völlig gleiche Gruppen weit auseinander auf leerer Fläche lassen sich nicht unterscheiden. Dann die Gruppen näher zusammenlegen oder nacheinander scannen („Neue Auslage“).
 - Die Liste lässt sich immer von Hand korrigieren.
 - Kartendaten von Scryfall. Magic: The Gathering ist eine Marke von Wizards of the Coast. Diese App steht in keiner Verbindung zu Wizards of the Coast, Scryfall oder Moxfield.
