@@ -70,6 +70,8 @@ export class SpreadCounter {
       matchRadius: 0.6, // in Kartenbreiten
       altAliasRadius: 1.2, // Split-Karten: zwei Titel auf einer Karte
       nmsRadius: 0.2,
+      sameLineAlong: 0.8, // gleicher Name auf derselben Zeile so nah: dieselbe Karte
+      sameLinePerp: 0.2,
       confirmHits: 2,
       instantConfirmScore: 0.97,
       instantConfirmConf: 0.95,
@@ -88,6 +90,13 @@ export class SpreadCounter {
       conflictRadius: 0.3, // so nah (Kartenbreiten) liegen zwei Karten "am selben Platz"
       isolationRadius: 0.6, // aufgefächerte Karten (enger als das) taugen nicht als Gegenbeweis
       distinctHits: 2, // so oft gelesen muss eine Karte sein, um zusätzlich zu zählen
+      misreadRatio: 3, // andere Karte am selben Platz so viel öfter gelesen: Lesefehler
+      nearestRatio: 0.5, // Reihen gleicher Karten: nächste Landmarke, wenn so viel näher als die zweite
+      weakTravel: 1.0, // ... das bestätigt die Position nur nach so wenig Weg seit der letzten Bestätigung
+      bigShift: 0.5, // größere Korrektur (Kartenbreiten) nur über eine Karte, die es nur einmal gibt
+      shockMin: 0.4, // Sprung im Tracking: so weit (Kartenbreiten) in einem Bild ...
+      shockRatio: 5, // ... und so viel weiter als die Bewegung davor
+      shockTravel: 30, // so lange (Weg) bleibt die Gegenhypothese "kein Sprung" offen
       ...opts,
     };
     this.reset();
@@ -105,8 +114,11 @@ export class SpreadCounter {
     this.lastTrackOk = false;
     this.travel = 0; // gesamte Kamerafahrt (Bildmitte) in Kartenbreiten
     this.anchorTravel = 0; // Stand bei der letzten erfolgreichen Ausrichtung
-    this.prevTrack = null; // {seg, c}: Bildmitte des letzten Tracking-Bilds
-    this.stats = { corrections: 0, relocalized: 0, merged: 0 };
+    this.prevTrack = null; // {seg, c}: Bildmitte und -ecken des letzten Tracking-Bilds
+    this.stats = { corrections: 0, relocalized: 0, merged: 0, unjumped: 0 };
+    this.steps = []; // letzte Bewegungen je Bild (Kartenbreiten)
+    this.shock = null; // offener Tracking-Sprung: {id, seg, a, b, travel}
+    this.shockId = 0;
   }
 
   // ---------- Tracking ----------
@@ -116,6 +128,7 @@ export class SpreadCounter {
     // Segment 0 ist die Welt
     this.segments.set(this.seg, { merged: this.seg === 0, toWorld: this.seg === 0 ? IDENTITY : null });
     this.anchorTravel = this.travel; // neues Koordinatensystem: Position per Definition sicher
+    this.shock = null;
     return this.seg;
   }
 
@@ -141,12 +154,28 @@ export class SpreadCounter {
     }
     this.lastTrackOk = !!entry;
     if (!entry) return false;
-    // Kamerafahrt mitschreiben (Bewegung der Bildmitte auf dem Tisch)
-    const c = applyH(entry.W, width / 2, height / 2);
+    // Kamerafahrt mitschreiben: mittlere Bewegung von Bildmitte und -ecken auf
+    // dem Tisch (so zählen auch Drehen und Zoomen als Weg, nicht nur Schieben)
+    const c = [[width / 2, height / 2], [0, 0], [width, 0], [width, height], [0, height]].map(([x, y]) => applyH(entry.W, x, y));
     if (!reset && this.prevTrack?.seg === entry.seg) {
-      this.travel += Math.hypot(c[0] - this.prevTrack.c[0], c[1] - this.prevTrack.c[1]) / this.typicalUnit(entry.seg);
+      const moved = c.reduce((sum, p, k) => sum + Math.hypot(p[0] - this.prevTrack.c[k][0], p[1] - this.prevTrack.c[k][1]), 0) / c.length;
+      const step = moved / this.typicalUnit(entry.seg);
+      this.travel += step;
+      // Noch keine Karte im Segment: nichts, woran sich die Position irren könnte
+      if (!this.instances.some((i) => i.seg === entry.seg)) this.anchorTravel = this.travel;
+      // Plötzlicher Sprung, viel größer als die Bewegung davor: Das Tracking
+      // hat sich womöglich verhakt (z. B. um eine Karte versetzt in einer Reihe
+      // gleicher Länder). Die Gegenhypothese "kein Sprung" bleibt offen, bis
+      // Erkennungen zwischen beiden entscheiden.
+      const med = this.steps.length >= 3 ? this.steps.slice().sort((a, b) => a - b)[this.steps.length >> 1] : 0;
+      if (step > this.opts.shockMin && step > this.opts.shockRatio * med && this.instances.some((i) => i.seg === entry.seg && i.confirmed)) {
+        this.shock = { id: ++this.shockId, seg: entry.seg, a: this.prevTrack.W, b: entry.W, travel: this.travel };
+      } else {
+        this.steps.push(step);
+        if (this.steps.length > 8) this.steps.shift();
+      }
     }
-    this.prevTrack = { seg: entry.seg, c };
+    this.prevTrack = { seg: entry.seg, c, W: entry.W };
     entry.travel = this.travel;
     this.frames.set(id, entry);
     this.frameOrder.push(id);
@@ -174,8 +203,9 @@ export class SpreadCounter {
     this.frameCounter++;
     const seg = fr.seg;
 
-    // Weltpositionen berechnen
-    let dets = this.nms(detections.map((d) => this.toSeg(d, fr.W)));
+    // Weltpositionen berechnen (k: Index der Erkennung)
+    const place = (W) => this.nms(detections.map((d, k) => ({ ...this.toSeg(d, W), k })));
+    let dets = place(fr.W);
 
     // Maximal gleichzeitig sichtbar (Untergrenze für die Anzahl)
     const perName = new Map();
@@ -184,36 +214,120 @@ export class SpreadCounter {
 
     // Neu ausrichten: bekannte Karten ziehen die Kameraposition gerade
     const travel = fr.travel ?? this.travel;
+    // Offener Tracking-Sprung: passt "kein Sprung" besser, wird er zurückgenommen.
+    // Unentschieden werden Karten, die es nur mit Sprung neu gäbe, nicht angelegt.
+    const hold = this.checkShock(seg, fr, travel, dets, place);
+    if (hold === true) dets = place(fr.W);
     const since = Math.max(0, travel - this.anchorTravel);
     const pose = this.refinePose(dets, seg, since);
     if (pose?.corr) {
       if (pose.global) this.stats.relocalized++;
       this.applyCorrection(seg, pose.corr, travel);
-      dets = this.nms(detections.map((d) => this.toSeg(d, fr.W)));
+      dets = place(fr.W);
     }
-    if (pose) this.anchorTravel = Math.max(this.anchorTravel, travel);
-    // Position dieses Bilds gilt als sicher: ausgerichtet oder kaum bewegt seitdem
-    const trusted = !!pose || since < this.opts.freeTravel;
-
+    // Schwache Ausrichtung (nur über "nächste" gleiche Karten) bestätigt die
+    // Position nur, wenn sie ohnehin kaum unsicher war (reine Drift-Pflege)
+    const verified = !!pose && (!pose.weak || since < this.opts.weakTravel);
     const assigned = this.assign(dets, seg);
+    if (verified) this.anchorTravel = Math.max(this.anchorTravel, travel);
+    // Position dieses Bilds gilt als sicher: ausgerichtet oder kaum bewegt seitdem
+    const trusted = verified || since < this.opts.freeTravel;
+
     for (const [di, inst] of assigned) {
       this.updateInstance(inst, dets[di]);
       if (trusted) inst.anchoredHits++;
     }
     const seen = [...assigned.values()];
     dets.forEach((d, di) => {
-      if (assigned.has(di)) return;
+      if (assigned.has(di) || (hold instanceof Set && hold.has(d.k))) return;
       const inst = this.createInstance(d, seg);
+      if (this.shock?.seg === seg && travel >= this.shock.travel) inst.shock = this.shock.id;
       inst.anchoredHits = trusted ? 1 : 0;
       inst.bornTravel = travel;
       seen.push(inst);
     });
     // Merken, welche Instanzen gleichzeitig zu sehen waren: die sind sicher verschieden
-    for (const a of seen) for (const b of seen) if (a !== b && a.name === b.name) a.coSeen.add(b.id);
+    for (const a of seen)
+      for (const b of seen) {
+        if (a === b) continue;
+        if (a.name === b.name) a.coSeen.add(b.id);
+        else a.together.add(b.id);
+      }
     this.mergeSplitInstances(seg);
 
     if (!this.segments.get(seg).merged) this.tryRelocalize(seg);
     return { used: true, corrected: !!pose?.corr, relocalized: !!pose?.global };
+  }
+
+  // Gegenhypothese zu einem Tracking-Sprung prüfen. Rückgabe: true (Sprung
+  // zurückgenommen), Set (Erkennungen, die nur mit Sprung neu wären: noch
+  // nicht anlegen) oder null. Karten, die nach dem Sprung angelegt wurden,
+  // tragen dessen Marke und wandern beim Zurücknehmen mit.
+  checkShock(seg, fr, travel, dets, place) {
+    const sh = this.shock;
+    if (!sh || sh.seg !== seg || travel < sh.travel) return null;
+    if (travel - sh.travel > this.opts.shockTravel) {
+      this.shock = null;
+      return null;
+    }
+    const U = matMul(sh.a, matInv(sh.b));
+    const alt = place(matMul(U, fr.W));
+    const mine = this.instances.filter((i) => i.seg === seg);
+    const moved = mine.map((i) => (i.shock === sh.id ? { ...i, ...this.mapInstance(i, U) } : i));
+    const judge = (list, insts) => {
+      const a = this.assignTo(list, insts);
+      const strong = list.map((d, i) => [d, i]).filter(([d]) => this.isStrong(d));
+      const hit = strong.filter(([, i]) => a.has(i));
+      const resid = hit.reduce((sum, [d, i]) => sum + Math.hypot(d.x - a.get(i).x, d.y - a.get(i).y) / a.get(i).unit, 0) / Math.max(1, hit.length);
+      return { hit: hit.length, missing: strong.filter(([, i]) => !a.has(i)).map(([d]) => d.k), resid };
+    };
+    const cur = judge(dets, mine), alter = judge(alt, moved);
+    if (!alter.missing.length && alter.hit >= 2 && (cur.missing.length || (cur.resid > 0.3 && alter.resid < 0.5 * cur.resid))) {
+      this.undoShock(seg, U, sh);
+      return true;
+    }
+    if (alter.missing.length) return null;
+    return new Set(cur.missing);
+  }
+
+  // Lage einer Instanz nach einer Korrektur S
+  mapInstance(i, S) {
+    const [x, y] = applyH(S, i.x, i.y);
+    const t = i.tn ? { tc: i.tc, ts: i.ts, tn: i.tn } : {};
+    if (i.tn) {
+      const rot = Math.atan2(S[3], S[0]);
+      t.tc = i.tc * Math.cos(rot) - i.ts * Math.sin(rot);
+      t.ts = i.tc * Math.sin(rot) + i.ts * Math.cos(rot);
+    }
+    return { x, y, unit: i.unit * Math.hypot(S[0], S[3]), ...t };
+  }
+
+  // Sprung zurücknehmen: Bilder seit dem Sprung und die seitdem angelegten
+  // Karten an die richtige Stelle; was dabei auf einer bekannten Karte landet,
+  // war ein Phantom
+  undoShock(seg, U, sh) {
+    this.shock = null;
+    this.stats.unjumped++;
+    for (const f of this.frames.values()) if (f.seg === seg && (f.travel ?? 0) >= sh.travel) f.W = matMul(U, f.W);
+    if (this.prevTrack?.seg === seg) {
+      this.prevTrack.c = this.prevTrack.c.map((p) => applyH(U, ...p));
+      this.prevTrack.W = matMul(U, this.prevTrack.W);
+    }
+    const tagged = this.instances.filter((i) => i.seg === seg && i.shock === sh.id);
+    for (const p of tagged) {
+      Object.assign(p, this.mapInstance(p, U));
+      delete p.shock;
+      const target = this.instances
+        .filter((q) => q !== p && q.seg === seg && q.name === p.name && !tagged.includes(q))
+        .map((q) => [Math.hypot(q.x - p.x, q.y - p.y), q])
+        .filter(([dist, q]) => dist < this.opts.conflictRadius * Math.max(p.unit, q.unit))
+        .sort((a, b) => a[0] - b[0])[0]?.[1];
+      if (target) {
+        this.absorb(target, p);
+        this.instances = this.instances.filter((i) => i !== p);
+        this.stats.merged++;
+      }
+    }
   }
 
   toSeg(d, W) {
@@ -232,15 +346,23 @@ export class SpreadCounter {
     return d.score >= 0.9 && d.conf >= 0.8;
   }
 
-  // Mehrfach-Boxen für denselben Titel zusammenfassen
+  // Mehrfach-Boxen für denselben Titel zusammenfassen. Gleicher Name auf
+  // derselben Zeile (versetzt in Leserichtung) ist derselbe Titel: zwei
+  // Karten nebeneinander liegen mindestens eine Kartenbreite auseinander.
   nms(dets) {
     const sorted = dets.slice().sort((a, b) => b.score * b.conf - a.score * a.conf);
     const keep = [];
     for (const d of sorted) {
       const dup = keep.find((k) => {
         if (k.name !== d.name) return false;
-        const r = (k.alias && d.alias && k.alias !== d.alias ? this.opts.altAliasRadius : this.opts.nmsRadius) * Math.max(k.unit, d.unit);
-        return Math.hypot(k.x - d.x, k.y - d.y) < r;
+        const unit = Math.max(k.unit, d.unit);
+        const r = (k.alias && d.alias && k.alias !== d.alias ? this.opts.altAliasRadius : this.opts.nmsRadius) * unit;
+        const dx = d.x - k.x, dy = d.y - k.y;
+        if (Math.hypot(dx, dy) < r) return true;
+        const t = k.theta ?? d.theta;
+        if (t == null) return false;
+        const along = Math.abs(dx * Math.cos(t) + dy * Math.sin(t)), perp = Math.abs(-dx * Math.sin(t) + dy * Math.cos(t));
+        return along < this.opts.sameLineAlong * unit && perp < this.opts.sameLinePerp * unit;
       });
       if (!dup) keep.push(d);
     }
@@ -261,10 +383,14 @@ export class SpreadCounter {
 
   // Eins-zu-eins-Zuordnung Erkennung -> Instanz (gleicher Name, gleiches Segment, nah genug)
   assign(dets, seg, radiusScale = 1) {
+    return this.assignTo(dets, this.instances.filter((i) => i.seg === seg), radiusScale);
+  }
+
+  assignTo(dets, instances, radiusScale = 1) {
     const pairs = [];
     dets.forEach((d, di) => {
-      for (const inst of this.instances) {
-        if (inst.seg !== seg || inst.name !== d.name) continue;
+      for (const inst of instances) {
+        if (inst.name !== d.name) continue;
         const dist = Math.hypot(inst.x - d.x, inst.y - d.y);
         if (dist < this.radiusFor(inst, d) * radiusScale) pairs.push([dist / inst.unit, di, inst]);
       }
@@ -293,14 +419,27 @@ export class SpreadCounter {
     const fit = (radius, landmarks, accept = () => true) => {
       const src = [], dst = [], units = [], names = [];
       const used = new Set();
+      // Paare: Erkennung -> einzige Landmarke gleichen Namens im Radius. Gibt
+      // es keine solche (nur Reihen gleicher Karten im Bild, z. B. Länder),
+      // dann die nächste, wenn sie deutlich näher liegt als die zweitnächste.
+      const unique = [], nearest = [];
       for (const d of strong) {
         if (!accept(d)) continue;
-        const c = landmarks.filter((i) => i.name === d.name && Math.hypot(i.x - d.x, i.y - d.y) < radius * i.unit);
-        if (c.length !== 1 || used.has(c[0])) continue; // nur eindeutige Zuordnungen
-        used.add(c[0]);
+        const c = landmarks
+          .filter((i) => i.name === d.name)
+          .map((i) => [Math.hypot(i.x - d.x, i.y - d.y), i])
+          .filter(([dist, i]) => dist < radius * i.unit)
+          .sort((a, b) => a[0] - b[0]);
+        if (c.length === 1) unique.push([d, c[0][1]]);
+        else if (c.length > 1 && c[0][0] < o.nearestRatio * c[1][0]) nearest.push([d, c[0][1]]);
+      }
+      const byNearest = !unique.length;
+      for (const [d, lm] of byNearest ? nearest : unique) {
+        if (used.has(lm)) continue;
+        used.add(lm);
         src.push([d.x, d.y]);
-        dst.push([c[0].x, c[0].y]);
-        units.push(c[0].unit);
+        dst.push([lm.x, lm.y]);
+        units.push(lm.unit);
         names.push(d.name);
       }
       if (src.length < 2) return null;
@@ -312,15 +451,25 @@ export class SpreadCounter {
       const scale = Math.hypot(S[0], S[3]);
       if (scale < 0.8 || scale > 1.25 || Math.abs(Math.atan2(S[3], S[0])) > 0.3) return null;
       const err = r.inliers.reduce((sum, k) => sum + Math.hypot(src[k][0] - dst[k][0], src[k][1] - dst[k][1]), 0) / r.inliers.length / unit;
-      return { S, inliers: r.inliers.length, names: new Set(r.inliers.map((k) => names[k])).size, err };
+      // Nur über "nächste" Landmarken: das taugt für Drift, nicht für Sprünge
+      if (byNearest && (err > 0.35 || Math.abs(scale - 1) > 0.1 || Math.abs(Math.atan2(S[3], S[0])) > 0.1)) return null;
+      const inl = new Set(r.inliers.map((k) => names[k]));
+      return { S, inliers: r.inliers.length, names: inl.size, err, weak: byNearest, distinct: [...inl].some(distinctive) };
     };
+    // Eine Karte, die es nur einmal gibt: Nur sie belegt einen großen Versatz.
+    // Reihen gleicher Länder (oder Playsets) sehen eine Reihe weiter genauso aus.
+    const known = new Map();
+    for (const i of lms) known.set(i.name, (known.get(i.name) || 0) + 1);
+    const distinctive = (n) => !BASIC_LAND.test(n) && known.get(n) === 1;
 
     // Kleine Korrektur
     const R = Math.min(o.refineMax, o.refineBase + o.refineRate * since);
     const local = fit(R, lms);
-    if (local) {
-      // nur anwenden, wenn die Abweichung spürbar ist (sonst rauscht es nur)
-      return { corr: local.err > 0.08 ? local.S : null };
+    if (local && (local.err <= o.bigShift || local.distinct)) {
+      // nur anwenden, wenn die Abweichung spürbar ist (sonst rauscht es nur).
+      // Über "nächste" Landmarken: Drift korrigieren, aber die Position gilt
+      // damit nicht als bestätigt (gleiche Karten nebeneinander sind mehrdeutig)
+      return { corr: local.err > 0.08 ? local.S : null, weak: local.weak };
     }
 
     // Große Neuausrichtung: bekannte Karten liegen deutlich woanders.
@@ -330,8 +479,8 @@ export class SpreadCounter {
     const secure = lms.filter((i) => i.anchoredHits >= 1);
     const countBy = (list) => list.reduce((m, x) => m.set(x.name, (m.get(x.name) || 0) + 1), new Map());
     const inFrame = countBy(strong);
-    const known = countBy(this.instances.filter((i) => i.seg === seg && i.anchoredHits >= 1));
-    const unique = (d) => !BASIC_LAND.test(d.name) && inFrame.get(d.name) === 1 && known.get(d.name) === 1;
+    const anchored = countBy(this.instances.filter((i) => i.seg === seg && i.anchoredHits >= 1));
+    const unique = (d) => !BASIC_LAND.test(d.name) && inFrame.get(d.name) === 1 && anchored.get(d.name) === 1;
     const g = fit(G, secure, unique);
     if (g && g.inliers >= o.globalMin && g.names >= o.globalMin && !this.conflicts(g.S, strong, secure)) return { corr: g.S, global: true };
     return null;
@@ -343,7 +492,11 @@ export class SpreadCounter {
     // Alle Bilder des Segments, damit die nachfolgenden Bilder (die aus diesen
     // weitergerechnet werden) die Korrektur behalten
     for (const f of this.frames.values()) if (f.seg === seg) f.W = matMul(S, f.W);
-    if (this.prevTrack?.seg === seg) this.prevTrack.c = applyH(S, ...this.prevTrack.c);
+    if (this.prevTrack?.seg === seg) {
+      this.prevTrack.c = this.prevTrack.c.map((p) => applyH(S, ...p));
+      this.prevTrack.W = matMul(S, this.prevTrack.W);
+    }
+    if (this.shock?.seg === seg) this.shock = { ...this.shock, a: matMul(S, this.shock.a), b: matMul(S, this.shock.b) };
 
     // Seit der letzten Ausrichtung angelegte Karten lagen mit falscher Position:
     // Phantome bekannter Karten verschmelzen, den Rest anteilig mitverschieben
@@ -379,6 +532,7 @@ export class SpreadCounter {
     keep.bestScore = Math.max(keep.bestScore, drop.bestScore);
     for (const x of drop.aliases) keep.aliases.add(x);
     for (const x of drop.coSeen) keep.coSeen.add(x);
+    for (const x of drop.together) keep.together.add(x);
     keep.tc += drop.tc;
     keep.ts += drop.ts;
     keep.tn += drop.tn;
@@ -401,6 +555,7 @@ export class SpreadCounter {
       lastFrame: this.frameCounter,
       bestScore: d.score,
       coSeen: new Set(),
+      together: new Set(), // andersnamige Instanzen im selben Bild gelesen
       anchoredHits: 1, // Treffer in Bildern mit sicherer Position (setzt onDetections)
       bornTravel: this.travel,
       // Leserichtung als Summe von Einheitsvektoren (Kreismittel, s. thetaOf)
@@ -569,7 +724,8 @@ export class SpreadCounter {
         fr.seg = 0;
       }
     }
-    if (this.prevTrack?.seg === seg) this.prevTrack = { seg: 0, c: applyH(S, ...this.prevTrack.c) };
+    if (this.prevTrack?.seg === seg) this.prevTrack = { seg: 0, c: this.prevTrack.c.map((p) => applyH(S, ...p)), W: matMul(S, this.prevTrack.W) };
+    if (this.shock?.seg === seg) this.shock = { ...this.shock, seg: 0, a: matMul(S, this.shock.a), b: matMul(S, this.shock.b) };
     // Instanzen in Segment 0 normalisieren
     for (const i of this.instances) if (this.segments.get(i.seg)?.merged) i.seg = 0;
     this.segments.delete(seg);
@@ -584,7 +740,7 @@ export class SpreadCounter {
     const world = [];
     const loose = new Map(); // nicht eingefügte Segmente: seg -> Instanzen
     for (const i of this.instances) {
-      if (!i.confirmed) continue;
+      if (!i.confirmed || this.misread(i)) continue;
       if (this.segments.get(i.seg)?.merged) world.push(i);
       else {
         if (!loose.has(i.seg)) loose.set(i.seg, []);
@@ -608,6 +764,22 @@ export class SpreadCounter {
     return out;
   }
 
+  // Zwei verschiedene Karten liegen nicht am selben Platz: Liegt dort eine
+  // andere, viel öfter gelesene Karte, ist diese hier ein Lesefehler. Ist ihr
+  // Name nur ein Teil des anderen ("Mountain" für "Mountain Goat", ein
+  // abgeschnittenes Wort), reicht es, dass der längere öfter gelesen wurde.
+  // Wurden beide im selben Bild gelesen, sind es zwei Karten (Fächer).
+  misread(inst) {
+    const o = this.opts;
+    const words = ` ${inst.name.toLowerCase()} `;
+    return this.instances.some((b) => {
+      if (b === inst || b.seg !== inst.seg || b.name === inst.name || b.together.has(inst.id) || inst.together.has(b.id)) return false;
+      if (Math.hypot(b.x - inst.x, b.y - inst.y) >= o.conflictRadius * Math.max(b.unit, inst.unit)) return false;
+      if (b.hits >= o.misreadRatio * inst.hits && b.hits >= o.misreadRatio) return true;
+      return b.hits > inst.hits && ` ${b.name.toLowerCase()} `.includes(words);
+    });
+  }
+
   // Für das Overlay: Instanzen des aktuellen Segments mit Bildposition im Frame
   visibleInstances(frameId) {
     const fr = this.frames.get(frameId);
@@ -626,10 +798,17 @@ export class SpreadCounter {
       });
   }
 
-  // Kreise (Tracking-Koordinaten), deren Titel nicht erneut gelesen werden müssen
+  // Kreise (Tracking-Koordinaten), deren Titel nicht erneut gelesen werden müssen.
+  // Nur Titel, die gerade erst gelesen wurden: jeder bekannte Titel kommt
+  // spätestens jedes dritte OCR-Bild wieder dran, sonst fehlen die Karten als
+  // Bezugspunkte gegen Drift.
   skipRegions(frameId, minHits = 4) {
+    const recent = (v) => {
+      const i = this.instances.find((x) => x.id === v.id);
+      return i && i.hits >= minHits && this.frameCounter - i.lastFrame < 2;
+    };
     return this.visibleInstances(frameId)
-      .filter((v) => v.confirmed && !v.provisional && this.instances.find((i) => i.id === v.id)?.hits >= minHits)
+      .filter((v) => v.confirmed && !v.provisional && recent(v))
       .map((v) => ({ cx: v.x, cy: v.y, r: v.unit * 0.25 }));
   }
 

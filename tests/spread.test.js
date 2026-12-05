@@ -1,193 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { SpreadCounter } from '../src/lib/spread.js';
-import { applyH, matInv, matMul } from '../src/lib/geometry.js';
-
-// Deterministischer Zufall
-function rng(seed) {
-  let s = seed >>> 0;
-  return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32);
-}
-
-const VIEW_W = 640, VIEW_H = 360;
-const CARD_W = 100; // Weltkoordinaten
-const TITLE_H = CARD_W / 11;
-
-// Welt -> Frame
-function pose(cx, cy, theta = 0, scale = 1) {
-  const c = Math.cos(theta) * scale, s = Math.sin(theta) * scale;
-  // p' = R*s*(p - c) + Mitte
-  return [c, -s, VIEW_W / 2 - (c * cx - s * cy), s, c, VIEW_H / 2 - (s * cx + c * cy), 0, 0, 1];
-}
-
-function grid(names, cols, spacing = 1.25) {
-  return names.map((name, i) => ({
-    name,
-    x: (i % cols) * CARD_W * spacing,
-    y: Math.floor(i / cols) * CARD_W * 1.4 * spacing,
-  }));
-}
-
-function counts(sc) {
-  return Object.fromEntries([...sc.counts().entries()].sort());
-}
-
-function expected(cards) {
-  const m = {};
-  for (const c of cards) m[c.name] = (m[c.name] || 0) + 1;
-  return Object.fromEntries(Object.entries(m).sort());
-}
-
-// Kamerafahrt simulieren. path: Liste von Posen; lossAt: Frames ohne Tracking
-//  drift:   zufälliger Fehler je Frame (unabhängig)
-//  walk:    Zufallsdrift wie beim echten Tracking (Verschiebung, Drehung, Maßstab)
-//  jumpAt/jump: einmaliger Tracking-Fehler (Verschiebung in Bildpixeln)
-//  ocrEvery/latency: OCR nur jedes n-te Bild, Ergebnis kommt `latency` Bilder später an
-function simulate(cards, path, { seed = 1, detectProb = 0.7, drift = 0, lossAt = [], posNoise = 1, walk = 0, jumpAt = -1, jump = [0, 0], ocrEvery = 1, latency = 0 } = {}) {
-  const r = rng(seed);
-  const sc = new SpreadCounter();
-  let prevPose = null;
-  let prevId = null;
-  const pending = [];
-  path.forEach((P, id) => {
-    if (prevPose === null || lossAt.includes(id)) {
-      sc.onTrack({ id, reset: true });
-    } else {
-      // H: prev-Frame -> aktueller Frame, mit Drift-Fehler
-      let H = matMul(P, matInv(prevPose));
-      if (drift) {
-        const e = [1 + (r() - 0.5) * drift * 0.01, (r() - 0.5) * drift * 0.01, (r() - 0.5) * drift, (r() - 0.5) * drift * 0.01, 1 + (r() - 0.5) * drift * 0.01, (r() - 0.5) * drift, 0, 0, 1];
-        H = matMul(e, H);
-      }
-      if (walk) {
-        const g = () => (r() + r() + r() - 1.5) * 2;
-        const a = g() * 0.0006 * walk, s = 1 + g() * 0.0006 * walk;
-        H = matMul([s * Math.cos(a), -s * Math.sin(a), g() * 0.5 * walk, s * Math.sin(a), s * Math.cos(a), g() * 0.5 * walk + 0.08 * walk, 0, 0, 1], H);
-      }
-      if (id === jumpAt) H = matMul([1, 0, jump[0], 0, 1, jump[1], 0, 0, 1], H);
-      sc.onTrack({ id, refId: prevId, H });
-    }
-    prevPose = P;
-    prevId = id;
-    if (id % ocrEvery === 0) pending.push([id, detect(cards, P, r, { detectProb, posNoise })]);
-    while (pending.length && pending[0][0] <= id - latency) sc.onDetections(...pending.shift());
-  });
-  return sc;
-}
-
-// Titel-Erkennungen, wie sie die OCR für Pose P liefern würde
-function detect(cards, P, r, { detectProb, posNoise }) {
-  const scale = Math.hypot(P[0], P[3]);
-  const angle = Math.atan2(P[3], P[0]);
-  const dets = [];
-  for (const c of cards) {
-    // Titel sitzt oben auf der Karte
-    const [fx, fy] = applyH(P, c.x, c.y - CARD_W * 0.6);
-    if (fx < 30 || fx > VIEW_W - 30 || fy < 10 || fy > VIEW_H - 10) continue;
-    if (r() > detectProb) continue;
-    dets.push({
-      name: c.name,
-      alias: c.name,
-      score: 1,
-      conf: 0.96,
-      rect: { cx: fx + (r() - 0.5) * posNoise * 2, cy: fy + (r() - 0.5) * posNoise * 2, w: 60 * scale, h: TITLE_H * scale, angle },
-    });
-  }
-  return dets;
-}
-
-// Schlangenlinie über ein Raster
-function snake(cards, { step = 25, scale = 1.6, theta = 0.05, rowStep = 70 } = {}) {
-  const xs = cards.map((c) => c.x), ys = cards.map((c) => c.y);
-  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys) - 60, y1 = Math.max(...ys);
-  const path = [];
-  let dir = 1;
-  for (let y = y0; y <= y1 + 1; y += rowStep) {
-    const row = [];
-    for (let x = x0; x <= x1 + 1; x += step) row.push(pose(x, y, theta, scale));
-    if (dir < 0) row.reverse();
-    path.push(...row);
-    dir = -dir;
-  }
-  return path;
-}
-
-// Kamera schwebt mit leichtem Wackeln über den Karten
-function hover(cards, frames = 24, scale = 1.3) {
-  const cx = cards.reduce((s, c) => s + c.x, 0) / cards.length;
-  const cy = cards.reduce((s, c) => s + c.y, 0) / cards.length - 40;
-  return Array.from({ length: frames }, (_, i) => pose(cx + Math.sin(i / 3) * 25, cy + Math.cos(i / 4) * 15, 0.03 * Math.sin(i / 5), scale));
-}
-
-// Mehrfach hin und zurück
-function loops(path, n) {
-  const out = [];
-  for (let k = 0; k < n; k++) out.push(...(k % 2 ? path.slice().reverse() : path));
-  return out;
-}
-
-// ---------- Einfarbiger Untergrund: Lücken ohne Tracking ----------
-
-// Sichtbarer Anteil einer Karte (100 × 140) im Bild
-function visibleShare(P, c) {
-  const pts = [[c.x - 50, c.y - 70], [c.x + 50, c.y - 70], [c.x + 50, c.y + 70], [c.x - 50, c.y + 70]].map(([x, y]) => applyH(P, x, y));
-  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
-  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-  const vis = Math.max(0, Math.min(VIEW_W, x1) - Math.max(0, x0)) * Math.max(0, Math.min(VIEW_H, y1) - Math.max(0, y0));
-  return vis / ((x1 - x0) * (y1 - y0));
-}
-
-// Wie der Vision-Worker auf einfarbigem Untergrund: Bilder ohne Karte haben
-// keine Punkte ("leer", kein neues Bezugsbild). Das erste Bild mit Karten
-// knüpft ans letzte Bezugsbild an, wenn es dieselbe Stelle zeigt, sonst
-// beginnt ein neues Segment.
-function simulateGaps(cards, path, { seed = 1, detectProb = 0.7, ocrEvery = 6, latency = 6 } = {}) {
-  const r = rng(seed);
-  const sc = new SpreadCounter();
-  let ref = null; // {id, P, cards}
-  let lost = false;
-  const pending = [];
-  path.forEach((P, id) => {
-    const seen = new Set(cards.filter((c) => visibleShare(P, c) > 0.15));
-    if (!seen.size) {
-      lost = true;
-      sc.onTrack({ id, refId: ref?.id, H: null });
-    } else {
-      if (!ref || (lost && ![...seen].some((c) => ref.cards.has(c)))) sc.onTrack({ id, reset: true });
-      else sc.onTrack({ id, refId: ref.id, H: matMul(P, matInv(ref.P)) });
-      ref = { id, P, cards: seen };
-      lost = false;
-    }
-    if (id % ocrEvery === 0) pending.push([id, detect(cards, P, r, { detectProb, posNoise: 1 })]);
-    while (pending.length && pending[0][0] <= id - latency) sc.onDetections(...pending.shift());
-  });
-  while (pending.length) sc.onDetections(...pending.shift());
-  return sc;
-}
-
-// 3×2-Gruppe ab x0
-function group(names, x0) {
-  return names.map((name, i) => ({ name, x: x0 + (i % 3) * 125, y: Math.floor(i / 3) * 175 }));
-}
-
-// Nah gefilmt, zweimal hin und zurück über beide Reihen und die Lücke
-function gapPath(cards, seed) {
-  const r = rng(seed * 7);
-  const x1 = Math.max(...cards.map((c) => c.x)) + 100;
-  const path = [];
-  let dir = 1;
-  for (let k = 0; k < 4; k++)
-    for (const y of [-60, 115]) {
-      const row = [];
-      for (let x = -100, i = 0; x <= x1; i++) {
-        row.push(pose(x, y, 0.03, 2.0));
-        x += 14 * (1 + 0.3 * Math.sin(i / 9 + r() * 0.5));
-      }
-      if (dir < 0) row.reverse();
-      path.push(...row);
-      dir = -dir;
-    }
-  return path;
-}
+import { applyH } from '../src/lib/geometry.js';
+import { VIEW_W, VIEW_H, CARD_W, TITLE_H, grid, counts, expected, simulate, snake, hover, loops, simulateGaps, group, gapPath, glitchH, rng } from './helpers/spread-sim.js';
+import { matInv } from '../src/lib/geometry.js';
 
 const GROUP_A = ['Sol Ring', 'Opt', 'Ponder', 'Forest', 'Brainstorm', 'Counterspell'];
 
@@ -315,7 +130,7 @@ describe('SpreadCounter', () => {
     const lands = grid(Array.from({ length: 12 }, (_, i) => ['Forest', 'Island', 'Mountain', 'Swamp'][i % 4]), 4, 1.1);
     for (const seed of [1, 2, 3, 4, 5]) {
       const sc = simulate(lands, loops(snake(lands, { step: 12, scale: 2.4, rowStep: 50 }), 4), { seed, walk: 1, ocrEvery: 6, latency: 6 });
-      for (const [name, n] of Object.entries(expected(lands))) expect(sc.counts().get(name)).toBeGreaterThanOrEqual(n);
+      expect(counts(sc)).toEqual(expected(lands));
     }
   });
 
@@ -421,5 +236,102 @@ describe('SpreadCounter', () => {
     const vis = sc.visibleInstances(path.length - 1);
     expect(vis.length).toBeGreaterThan(0);
     expect(sc.skipRegions(path.length - 1).length).toBeGreaterThan(0);
+  });
+});
+
+// Härtetests: schwierige Aufnahme-Situationen, jeweils über mehrere Zufallsläufe.
+// Gezählt wird, wie viele Läufe exakt stimmen (Messwerte im Kommentar: vorher → jetzt
+// bei 20 Läufen).
+describe('SpreadCounter: Härtetests', () => {
+  const POOL = ['Duress', 'Shock', 'Fireball', 'Giant Growth', 'Llanowar Elves', 'Birds of Paradise', 'Swords to Plowshares', 'Path to Exile', 'Doom Blade', 'Murder', 'Cancel', 'Negate', 'Divination', 'Preordain', 'Consider', 'Mana Leak', 'Remand', 'Rampant Growth', 'Cultivate', 'Wrath of God', 'Day of Judgment', 'Raise the Alarm', 'Disenchant', 'Naturalize', 'Ancestral Recall', 'Time Walk', 'Mox Pearl', 'Black Lotus', 'Demonic Tutor', 'Vampiric Tutor'];
+  const base = { ocrEvery: 6, latency: 6, flush: true };
+  const cards12 = grid(NAMES, 4);
+  const sweep = loops(snake(cards12, { step: 12 }), 3);
+  const exact = (cards, run, seeds) => seeds.filter((seed) => JSON.stringify(counts(run(seed))) === JSON.stringify(expected(cards))).length;
+  const seeds = (n) => Array.from({ length: n }, (_, i) => i + 1);
+
+  // 48 Karten: 24 einzeln, 6 doppelt, 12 Länder, durchmischt
+  function big() {
+    const names = [...POOL.slice(0, 24), ...POOL.slice(24, 30), ...POOL.slice(24, 30), ...Array(4).fill('Forest'), ...Array(4).fill('Island'), ...Array(4).fill('Mountain')];
+    const r = rng(42);
+    for (let i = names.length - 1; i > 0; i--) {
+      const j = Math.floor(r() * (i + 1));
+      [names[i], names[j]] = [names[j], names[i]];
+    }
+    return grid(names, 8);
+  }
+  // Schlange, auf direktem Weg zurück zum Start, dann noch einmal
+  function closing(cards, o) {
+    const p = snake(cards, o);
+    const a = p[p.length - 1], b = p[0];
+    const at = (P) => { const M = matInv(P); return [(M[0] * 320 + M[1] * 180 + M[2]) / (M[6] * 320 + M[7] * 180 + M[8]), (M[3] * 320 + M[4] * 180 + M[5]) / (M[6] * 320 + M[7] * 180 + M[8])]; };
+    const [x0, y0] = at(a), [x1, y1] = at(b);
+    const n = Math.round(Math.hypot(x1 - x0, y1 - y0) / (o.step || 25));
+    const s = Math.hypot(a[0], a[3]), th = Math.atan2(a[3], a[0]);
+    const c = Math.cos(th) * s, si = Math.sin(th) * s;
+    const back = [];
+    for (let i = 1; i < n; i++) {
+      const x = x0 + ((x1 - x0) * i) / n, y = y0 + ((y1 - y0) * i) / n;
+      back.push([c, -si, 320 - (c * x - si * y), si, c, 180 - (si * x + c * y), 0, 0, 1]);
+    }
+    return [...p, ...back, ...p];
+  }
+
+  it('große Auslage (48 Karten) mit Rückweg zum Start und Skip-Regionen', () => {
+    // 19/20 → 20/20
+    const c = big();
+    const path = closing(c, { step: 12, scale: 2.0, rowStep: 60 });
+    expect(exact(c, (seed) => simulate(c, path, { ...base, seed, walk: 3, skip: true }), seeds(8))).toBeGreaterThanOrEqual(7);
+  });
+
+  it('Tracking springt in Drehung und Zoom (keine Bewegung der Bildmitte)', () => {
+    for (const H of [glitchH(0.3), glitchH(0, 1.3), glitchH(-0.18, 0.85, 40, -20)])
+      expect(exact(cards12, (seed) => simulate(cards12, sweep, { ...base, seed, glitches: [{ at: 150 + seed * 7, H }] }), seeds(6))).toBe(6);
+  });
+
+  it('Zoomen, gekippte Kamera, dichte Auslage, Nahaufnahme', () => {
+    const zoom = loops(snake(cards12, { step: 10, rowStep: 50, zoom: (i) => 1.3 + 2.2 * (0.5 - 0.5 * Math.cos(i / 25)) }), 3);
+    expect(exact(cards12, (seed) => simulate(cards12, zoom, { ...base, seed, walk: 2 }), seeds(5))).toBe(5);
+    const tilt = loops(snake(cards12, { step: 12, tilt: (i) => [0.0005 * Math.sin(i / 30), 0.0004 * Math.cos(i / 45)] }), 3);
+    expect(exact(cards12, (seed) => simulate(cards12, tilt, { ...base, seed, walk: 2, persp: 1 }), seeds(5))).toBe(5);
+    const dense = grid(['Sol Ring', 'Sol Ring', 'Opt', 'Island', 'Island', 'Island', 'Ponder', 'Brainstorm', 'Opt', 'Counterspell', 'Duress', 'Shock'], 4, 1.0);
+    const dp = loops(snake(dense, { step: 12, scale: 2.0, rowStep: 50 }), 3);
+    expect(exact(dense, (seed) => simulate(dense, dp, { ...base, seed, walk: 3 }), seeds(5))).toBe(5);
+    const close = loops(snake(cards12, { step: 8, scale: 4.0, rowStep: 35 }), 2);
+    expect(exact(cards12, (seed) => simulate(cards12, close, { ...base, seed, walk: 2 }), seeds(5))).toBe(5);
+  });
+
+  it('Lesefehler: falsche Namen, "Mountain" statt "Mountain Goat", doppelte Boxen', () => {
+    // 0/20 → 20/20
+    const c = grid([...NAMES.slice(0, 11), 'Mountain Goat'], 4);
+    const p = loops(snake(c, { step: 12 }), 3);
+    const opts = { ...base, walk: 2, misread: 0.04, misreadNames: POOL, confuse: { from: 'Mountain Goat', to: 'Mountain', p: 0.15 }, dupBox: 0.05 };
+    expect(exact(c, (seed) => simulate(c, p, { ...opts, seed }), seeds(8))).toBe(8);
+  });
+
+  it('gedrehte Karten (±15°, 90°, 180°) zusammen mit Skip-Regionen', () => {
+    const run = (seed) => {
+      const r = rng(seed * 5);
+      const c = grid(NAMES, 4).map((k, i) => ({ ...k, a: i === 5 ? Math.PI : i === 9 ? Math.PI / 2 : (r() - 0.5) * 0.5 }));
+      return [c, simulate(c, loops(snake(c, { step: 12 }), 3), { ...base, seed, walk: 2, skip: true })];
+    };
+    for (const seed of seeds(6)) {
+      const [c, sc] = run(seed);
+      expect(counts(sc)).toEqual(expected(c));
+    }
+  });
+
+  it('Länderreihen: Tracking verhakt sich um genau eine Karte', () => {
+    // 0/20 → 20/20 (ein Sprung); 0/20 → 15/20 (wiederholte Sprünge)
+    const rows = grid([...Array(4).fill('Forest'), ...Array(4).fill('Island'), ...Array(4).fill('Mountain')], 4, 1.1);
+    const p = loops(snake(rows, { step: 12, scale: 2.4, rowStep: 50 }), 4);
+    expect(exact(rows, (seed) => simulate(rows, p, { ...base, seed, walk: 1, glitches: [{ at: 150 + seed * 5, H: glitchH(0, 1, 264, 0) }] }), seeds(6))).toBe(6);
+    const many = (seed) => {
+      const r = rng(seed * 13);
+      const glitches = [];
+      for (let at = 80; at < p.length; at += 120 + Math.floor(r() * 80)) glitches.push({ at, H: glitchH(0, 1, (r() < 0.5 ? -1 : 1) * 264, 0) });
+      return simulate(rows, p, { ...base, seed, walk: 1, glitches });
+    };
+    expect(exact(rows, many, seeds(10))).toBeGreaterThanOrEqual(6);
   });
 });
