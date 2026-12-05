@@ -1,6 +1,7 @@
 // E2E-Test mit Chromiums Fake-Kamera.
 // Voraussetzungen: npm run build, Testvideos (python tests/e2e/make_videos.py <ordner>)
-// Nutzung: node tests/e2e/run.mjs [spread|stack|list|smoke] [video-ordner]
+// Nutzung: node tests/e2e/run.mjs [spread|spread-gap|spread-blank|stack|list|smoke] [video-ordner]
+//   spread-gap/-blank: zwei Gruppen mit leerer Fläche dazwischen (Filz bzw. einfarbig)
 //   list: Bedienung der Kartenliste (Mehrfachauswahl, Tastatur, Touch), ohne Video
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
@@ -35,6 +36,8 @@ const backend = process.env.BACKEND || 'wasm';
 // TRACE=datei: Debug-Modus an und alle Debug-Ausgaben in die Datei schreiben
 const trace = process.env.TRACE;
 await page.addInitScript(([b, debug]) => {
+  // TRACE: Eingaben des Ausbreiten-Zählers mitschreiben (zum Nachspielen in Node)
+  if (debug) globalThis.__SPREAD_TRACE = true;
   const k = 'mtg-scanner.settings.v1';
   const s = JSON.parse(localStorage.getItem(k) || '{}');
   if (s.backend !== b || !!s.debug !== debug) localStorage.setItem(k, JSON.stringify({ ...s, backend: b, debug }));
@@ -56,9 +59,10 @@ try {
       await page.click('#btn-start');
       const t0 = Date.now();
       // Stapel: einmal durch; Ausbreiten: Video läuft ~3× hin und her (Schleifen
-      // und Tracking-Sprünge am Videoende dürfen nichts doppelt zählen)
+      // und Tracking-Sprünge am Videoende dürfen nichts doppelt zählen);
+      // Lücken-Videos: 2× (viermal über die leere Fläche)
       const d = JSON.parse(readFileSync(join(dir, `${scenario}.duration.json`), 'utf8'));
-      const dur = scenario === 'stack' ? d.content_s + 3 : d.total_s * 3;
+      const dur = scenario === 'stack' ? d.content_s + 3 : scenario === 'spread' ? d.total_s * 3 : d.total_s * 2;
       const pauseAt = scenario === 'spread' ? dur * 0.4 : Infinity;
       let pauseFail = null;
       let i = 0;
@@ -80,7 +84,7 @@ try {
         console.log(`${((Date.now() - t0) / 1000).toFixed(0)}s  ${counter}  |  ${status}`);
         if (i++ % 3 === 0) await page.screenshot({ path: join(shots, `${scenario}-${String(i).padStart(2, '0')}.png`) });
       }
-      if (scenario === 'spread') await page.click('#btn-undo'); // "Neue Auslage" = übernehmen
+      if (scenario.startsWith('spread')) await page.click('#btn-undo'); // "Neue Auslage" = übernehmen
       await page.click('#btn-list');
       const text = await page.textContent('#export-preview');
       await page.screenshot({ path: join(shots, `${scenario}-list.png`) });

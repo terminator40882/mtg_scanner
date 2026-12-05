@@ -21,6 +21,12 @@
 //  - große Neuausrichtung: nur mit ≥ 3 eindeutigen, sicher verorteten Karten
 //  - Karten, die in der Zwischenzeit mit falscher Position neu angelegt wurden
 //    ("Phantome"), werden danach mit dem Original verschmolzen
+//
+// Zwei verschiedene Karten können nicht am selben Platz liegen: Eine
+// Einfügung, bei der eine Karte auf einer anderen landet, ist falsch. Und
+// ein Segment, das (noch) nicht eingefügt werden kann (z. B. nach einer
+// leeren Fläche ohne Tracking), darf eine gleichnamige Karte zusätzlich
+// zählen, wenn sie nachweislich nicht die bekannte sein kann.
 import { IDENTITY, applyH, matInv, matMul, localScale, ransacSimilarity } from './geometry.js';
 
 // Standardländer gibt es oft mehrfach in gleicher Anordnung: für die große
@@ -29,6 +35,34 @@ const BASIC_LAND = /^(snow-covered )?(plains|island|swamp|mountain|forest|wastes
 
 // Kartenbreite ≈ 11 × Höhe der Titel-Textbox (PP-OCR-Box inkl. Rand)
 export const CARD_WIDTH_PER_TITLE_HEIGHT = 11;
+
+// Winkel auf (-π, π]
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
+// Mittlere Leserichtung einer Instanz (Kreismittel), null wenn unbekannt oder
+// widersprüchlich (z. B. mal richtig herum, mal auf dem Kopf gelesen)
+function thetaOf(inst) {
+  if (!inst.tn) return null;
+  const r = Math.hypot(inst.tc, inst.ts);
+  return r >= 0.5 * inst.tn ? Math.atan2(inst.ts, inst.tc) : null;
+}
+
+// Gespeicherte Leserichtung mitdrehen (Instanz wird um `a` gedreht)
+function rotateTheta(inst, a) {
+  if (!inst.tn || !a) return;
+  const c = Math.cos(a), s = Math.sin(a);
+  [inst.tc, inst.ts] = [c * inst.tc - s * inst.ts, s * inst.tc + c * inst.ts];
+}
+
+// Ähnlichkeitstransformation, die Karte a auf Karte b legt (Drehung aus den
+// Leserichtungen, Maßstab aus den Kartengrößen); null ohne Leserichtung
+function pairTransform(a, b) {
+  const ta = thetaOf(a), tb = thetaOf(b);
+  if (ta === null || tb === null) return null;
+  const rot = tb - ta, sc = b.unit / a.unit;
+  const c = Math.cos(rot) * sc, s = Math.sin(rot) * sc;
+  return [c, -s, b.x - (c * a.x - s * a.y), s, c, b.y - (s * a.x + c * a.y), 0, 0, 1];
+}
 
 export class SpreadCounter {
   constructor(opts = {}) {
@@ -49,6 +83,11 @@ export class SpreadCounter {
       globalRate: 0.5, // Suchradius große Neuausrichtung: refineBase + globalRate·s
       globalMin: 3, // so viele eindeutige Karten braucht die große Neuausrichtung
       freeTravel: 0.5, // so weit gilt die Position nach einer Ausrichtung noch als sicher
+      relocalizeAngleTol: 0.2, // Einfügen: Drehung muss zu den Kartenwinkeln passen (rad)
+      relocalizeScaleTol: 0.2, // ... und der Maßstab zu den Kartengrößen
+      conflictRadius: 0.3, // so nah (Kartenbreiten) liegen zwei Karten "am selben Platz"
+      isolationRadius: 0.6, // aufgefächerte Karten (enger als das) taugen nicht als Gegenbeweis
+      distinctHits: 2, // so oft gelesen muss eine Karte sein, um zusätzlich zu zählen
       ...opts,
     };
     this.reset();
@@ -92,6 +131,13 @@ export class SpreadCounter {
       const ref = this.frames.get(refId);
       const inv = matInv(H);
       if (ref && inv) entry = { seg: ref.seg, W: matMul(ref.W, inv) };
+      else if (!ref) {
+        // Referenz unbekannt (z. B. nach "Neue Auslage"): sonst liefe die
+        // ganze folgende Kette ins Leere -> wie ein Abriss behandeln
+        this.newSegment();
+        entry = { seg: this.seg, W: IDENTITY };
+        reset = true;
+      }
     }
     this.lastTrackOk = !!entry;
     if (!entry) return false;
@@ -173,7 +219,13 @@ export class SpreadCounter {
   toSeg(d, W) {
     const [x, y] = applyH(W, d.rect.cx, d.rect.cy);
     const s = localScale(W, d.rect.cx, d.rect.cy);
-    return { ...d, x, y, unit: Math.max(1, d.rect.h * s * CARD_WIDTH_PER_TITLE_HEIGHT) };
+    // Leserichtung des Titels im Segment (Karte auf dem Kopf: +π)
+    let theta = null;
+    if (Number.isFinite(d.rect.angle)) {
+      const [x1, y1] = applyH(W, d.rect.cx + Math.cos(d.rect.angle) * 10, d.rect.cy + Math.sin(d.rect.angle) * 10);
+      theta = Math.atan2(y1 - y, x1 - x);
+    }
+    return { ...d, x, y, theta, unit: Math.max(1, d.rect.h * s * CARD_WIDTH_PER_TITLE_HEIGHT) };
   }
 
   isStrong(d) {
@@ -281,7 +333,7 @@ export class SpreadCounter {
     const known = countBy(this.instances.filter((i) => i.seg === seg && i.anchoredHits >= 1));
     const unique = (d) => !BASIC_LAND.test(d.name) && inFrame.get(d.name) === 1 && known.get(d.name) === 1;
     const g = fit(G, secure, unique);
-    if (g && g.inliers >= o.globalMin && g.names >= o.globalMin) return { corr: g.S, global: true };
+    if (g && g.inliers >= o.globalMin && g.names >= o.globalMin && !this.conflicts(g.S, strong, secure)) return { corr: g.S, global: true };
     return null;
   }
 
@@ -297,6 +349,7 @@ export class SpreadCounter {
     // Phantome bekannter Karten verschmelzen, den Rest anteilig mitverschieben
     const secure = this.instances.filter((i) => i.seg === seg && i.anchoredHits >= 1);
     const span = travel - this.anchorTravel;
+    const rot = Math.atan2(S[3], S[0]);
     for (const p of this.instances.filter((i) => i.seg === seg && !(i.anchoredHits >= 1))) {
       const [sx, sy] = applyH(S, p.x, p.y);
       const target = secure
@@ -305,6 +358,7 @@ export class SpreadCounter {
         .filter(([dist, q]) => dist < this.opts.matchRadius * Math.max(p.unit, q.unit))
         .sort((a, b) => a[0] - b[0])[0]?.[1];
       if (target) {
+        rotateTheta(p, rot);
         this.absorb(target, p);
         this.instances = this.instances.filter((i) => i !== p);
         this.stats.merged++;
@@ -313,6 +367,7 @@ export class SpreadCounter {
       const f = span > 1e-6 ? Math.min(1, Math.max(0, ((p.bornTravel ?? travel) - this.anchorTravel) / span)) : 1;
       p.x += f * (sx - p.x);
       p.y += f * (sy - p.y);
+      rotateTheta(p, f * rot);
     }
   }
 
@@ -324,6 +379,9 @@ export class SpreadCounter {
     keep.bestScore = Math.max(keep.bestScore, drop.bestScore);
     for (const x of drop.aliases) keep.aliases.add(x);
     for (const x of drop.coSeen) keep.coSeen.add(x);
+    keep.tc += drop.tc;
+    keep.ts += drop.ts;
+    keep.tn += drop.tn;
   }
 
   createInstance(d, seg) {
@@ -345,6 +403,10 @@ export class SpreadCounter {
       coSeen: new Set(),
       anchoredHits: 1, // Treffer in Bildern mit sicherer Position (setzt onDetections)
       bornTravel: this.travel,
+      // Leserichtung als Summe von Einheitsvektoren (Kreismittel, s. thetaOf)
+      tc: d.theta == null ? 0 : Math.cos(d.theta),
+      ts: d.theta == null ? 0 : Math.sin(d.theta),
+      tn: d.theta == null ? 0 : 1,
     };
     if (this.opts.confirmHits <= 1) inst.confirmed = true;
     this.instances.push(inst);
@@ -372,6 +434,11 @@ export class SpreadCounter {
     inst.x += (d.x - inst.x) * w;
     inst.y += (d.y - inst.y) * w;
     inst.unit += (d.unit - inst.unit) * w;
+    if (d.theta != null) {
+      inst.tc += Math.cos(d.theta);
+      inst.ts += Math.sin(d.theta);
+      inst.tn++;
+    }
     inst.hits++;
     if (d.alias) inst.aliases.add(d.alias);
     inst.lastFrame = this.frameCounter;
@@ -379,11 +446,60 @@ export class SpreadCounter {
     if (inst.hits >= this.opts.confirmHits) inst.confirmed = true;
   }
 
+  // Karten aus `from` nach Transformation S gegen `to` prüfen: Wie viele
+  // landen auf einer Karte anderen Namens (Widerspruch), wie viele auf einer
+  // gleichnamigen (Bestätigung)? Nur einzeln liegende Karten zählen
+  // (aufgefächerte liegen absichtlich eng beieinander); mit `solidOnly` nur
+  // mehrfach gelesene. `from` darf auch Erkennungen enthalten.
+  evidence(S, from, to, solidOnly = false) {
+    const o = this.opts;
+    const solid = (q) => !solidOnly || (q.hits ?? 2) >= 2;
+    const isolated = (q, list) => !list.some((p) => p !== q && Math.hypot(p.x - q.x, p.y - q.y) < o.isolationRadius * Math.max(p.unit, q.unit));
+    let conflict = 0, support = 0;
+    for (const q of from) {
+      if (!solid(q) || !isolated(q, from)) continue;
+      const [x, y] = applyH(S, q.x, q.y);
+      let same = false, other = false;
+      for (const w of to) {
+        if (!solid(w) || Math.hypot(w.x - x, w.y - y) >= o.conflictRadius * w.unit) continue;
+        if (w.name === q.name) same = true;
+        else if (isolated(w, to)) other = true;
+      }
+      if (same) support++;
+      else if (other) conflict++;
+    }
+    return { conflict, support };
+  }
+
+  conflicts(S, from, to) {
+    return this.evidence(S, from, to).conflict;
+  }
+
+  // Karte a (Segment, nicht eingefügt) ist nachweislich keine der
+  // gleichnamigen Weltkarten: Legt man sie auf jede davon, landen jedes Mal
+  // mehr ihrer Nachbarn auf anderen Karten als auf gleichnamigen (ein
+  // einzelner Lesefehler neben passenden Nachbarn widerlegt also nichts).
+  provenDistinct(a, segList, world) {
+    // einmalige Lesungen können Lesefehler sein: nur mehrfach gelesene
+    // Karten vergleichen (s. counts)
+    if (a.hits < this.opts.distinctHits) return false;
+    const twins = world.filter((b) => b.name === a.name && b.hits >= this.opts.distinctHits);
+    const others = segList.filter((q) => q !== a);
+    if (!twins.length || !others.length) return false;
+    for (const b of twins) {
+      const S = pairTransform(a, b);
+      if (!S) return false;
+      const { conflict, support } = this.evidence(S, others, world, true);
+      if (conflict <= support) return false;
+    }
+    return true;
+  }
+
   tryRelocalize(seg) {
     const segInst = this.instances.filter((i) => i.seg === seg && i.confirmed);
     const world = this.instances.filter((i) => this.segments.get(i.seg)?.merged && i.confirmed);
     if (segInst.length < this.opts.relocalizeMin || !world.length) return false;
-    const src = [], dst = [], names = [], ratios = [];
+    const src = [], dst = [], names = [], ratios = [], turns = [];
     const nameCount = (list, n) => list.filter((i) => i.name === n).length;
     let ambiguous = false;
     for (const a of segInst)
@@ -393,6 +509,8 @@ export class SpreadCounter {
           dst.push([b.x, b.y]);
           names.push(a.name);
           ratios.push(b.unit / a.unit);
+          const ta = thetaOf(a), tb = thetaOf(b);
+          turns.push(ta === null || tb === null ? null : tb - ta);
           if (nameCount(segInst, a.name) > 1 || nameCount(world, a.name) > 1) ambiguous = true;
         }
     if (src.length < this.opts.relocalizeMin) return false;
@@ -404,10 +522,18 @@ export class SpreadCounter {
     // Bei doppelten Namen braucht es mehr Bestätigung (sonst falsche Zuordnung möglich)
     const need = ambiguous ? this.opts.relocalizeMin + 1 : this.opts.relocalizeMin;
     if (inl.length < need || distinct.size < this.opts.relocalizeMin) return false;
-    // Maßstab muss zu den gemessenen Kartengrößen passen
+    // Aus zwei Punktpaaren passt immer eine Transformation: Maßstab und
+    // Drehung müssen deshalb zu den Kartengrößen und Leserichtungen passen
     const scale = Math.hypot(r.matrix[0], r.matrix[3]);
     const expect = inl.reduce((s, k) => s + ratios[k], 0) / inl.length;
-    if (Math.abs(scale - expect) / expect > 0.3) return false;
+    if (Math.abs(scale - expect) / expect > this.opts.relocalizeScaleTol) return false;
+    const t = inl.map((k) => turns[k]).filter((x) => x !== null);
+    if (t.length) {
+      const turn = Math.atan2(t.reduce((s, x) => s + Math.sin(x), 0), t.reduce((s, x) => s + Math.cos(x), 0));
+      if (Math.abs(wrap(Math.atan2(r.matrix[3], r.matrix[0]) - turn)) > this.opts.relocalizeAngleTol) return false;
+    }
+    // Keine Karte darf dabei auf einer anderen landen
+    if (this.conflicts(r.matrix, segInst, world)) return false;
     this.mergeSegment(seg, r.matrix);
     return true;
   }
@@ -417,10 +543,12 @@ export class SpreadCounter {
     segInfo.merged = true;
     segInfo.toWorld = S;
     const scale = Math.hypot(S[0], S[3]);
+    const rot = Math.atan2(S[3], S[0]);
     const moving = this.instances.filter((i) => i.seg === seg);
     this.instances = this.instances.filter((i) => i.seg !== seg);
     for (const inst of moving) {
       const [x, y] = applyH(S, inst.x, inst.y);
+      rotateTheta(inst, rot);
       const d = { name: inst.name, alias: [...inst.aliases][0], x, y, unit: inst.unit * scale, score: inst.bestScore, conf: 1 };
       const worldSame = this.instances.filter((i) => this.segments.get(i.seg)?.merged && i.name === inst.name);
       const target = worldSame
@@ -453,16 +581,29 @@ export class SpreadCounter {
   // Maximum (vermutlich dieselben Karten erneut gesehen); Untergrenze: maximal
   // gleichzeitig sichtbar.
   counts() {
-    const perSeg = new Map(); // seg -> Map(name -> n)
+    const world = [];
+    const loose = new Map(); // nicht eingefügte Segmente: seg -> Instanzen
     for (const i of this.instances) {
       if (!i.confirmed) continue;
-      const seg = this.segments.get(i.seg)?.merged ? 0 : i.seg;
-      if (!perSeg.has(seg)) perSeg.set(seg, new Map());
-      const m = perSeg.get(seg);
-      m.set(i.name, (m.get(i.name) || 0) + 1);
+      if (this.segments.get(i.seg)?.merged) world.push(i);
+      else {
+        if (!loose.has(i.seg)) loose.set(i.seg, []);
+        loose.get(i.seg).push(i);
+      }
     }
-    const out = new Map();
-    for (const m of perSeg.values()) for (const [n, c] of m) out.set(n, Math.max(out.get(n) || 0, c));
+    const countBy = (list) => list.reduce((m, x) => m.set(x.name, (m.get(x.name) || 0) + 1), new Map());
+    const inWorld = countBy(world);
+    const out = new Map(inWorld);
+    // Ein loses Segment kann dieselben Karten zeigen wie die Welt (oder wie
+    // ein anderes loses Segment): Maximum statt Summe. Zusätzlich zählt, was
+    // nachweislich nicht die gleichnamige Weltkarte ist.
+    for (const list of loose.values())
+      for (const [n, c] of countBy(list)) {
+        let best = Math.max(out.get(n) || 0, c);
+        const w = world.filter((b) => b.name === n && b.hits >= this.opts.distinctHits).length;
+        if (w) best = Math.max(best, w + list.filter((a) => a.name === n && this.provenDistinct(a, list, world)).length);
+        out.set(n, best);
+      }
     for (const [n, c] of this.maxSimultaneous) if (out.has(n) || c >= 2) out.set(n, Math.max(out.get(n) || 0, c));
     return out;
   }

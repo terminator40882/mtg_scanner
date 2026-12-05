@@ -6,6 +6,15 @@ import { PerfController } from './perf.js';
 
 const TRACK_W = 640;
 
+// Ist die Titelzeile womöglich vom Bildrand abgeschnitten? Entscheidend sind
+// Anfang und Ende der Zeile ("Lightning B" würde sonst zu "Blightning").
+// Ein Titel, der vollständig dicht am oberen oder unteren Rand liegt, zählt.
+export function clippedAtEdge(rect, w, h) {
+  const m = Math.max(3, 0.25 * rect.h);
+  const dx = (Math.cos(rect.angle) * rect.w) / 2, dy = (Math.sin(rect.angle) * rect.w) / 2;
+  return [[rect.cx - dx, rect.cy - dy], [rect.cx + dx, rect.cy + dy]].some(([x, y]) => x < m || y < m || x > w - m || y > h - m);
+}
+
 export class Scanner {
   constructor({ video, overlay, collection, feedback, ui }) {
     this.video = video;
@@ -28,6 +37,8 @@ export class Scanner {
     this.quads = [];
     this.sharpHist = [];
     this.resets = [];
+    this.lostSince = null;
+    this.lastLost = null;
     this.debug = false;
     this.info = {};
     // Gründe, aus denen gerade nicht gescannt wird (z. B. Liste oder Einstellungen offen)
@@ -130,6 +141,8 @@ export class Scanner {
     this.lastTrackId = null;
     this.sharpHist = [];
     this.resets = [];
+    this.lostSince = null;
+    this.lastLost = null;
     this.video.play?.()?.catch?.(() => {});
     if (this.running) this.startLoops();
   }
@@ -170,7 +183,7 @@ export class Scanner {
     this.visionBusy = true;
     const wantQuads = this.debug || id % 3 === 0;
     createImageBitmap(this.video, { resizeWidth: tw, resizeHeight: th, resizeQuality: 'low' })
-      .then((bitmap) => this.vision.postMessage({ type: 'track', id, ts: now, bitmap, quads: wantQuads }, [bitmap]))
+      .then((bitmap) => this.vision.postMessage({ type: 'track', id, ts: now, bitmap, quads: wantQuads, adaptive: this.mode === 'spread' }, [bitmap]))
       .catch(() => (this.visionBusy = false));
 
     if (this.ocrReady && !this.ocrBusy && this.ocrAllowed()) {
@@ -223,13 +236,22 @@ export class Scanner {
     if (this.sharpHist.length > 30) this.sharpHist.shift();
     if (m.quads?.length || this.quads.length) this.quads = (m.quads || []).map((q) => q.map(([x, y]) => [x / this.k, y / this.k]));
     if (this.mode === 'spread') {
-      this.spread.onTrack({ id: m.id, refId: m.refId, H: m.H, reset: m.reset, width: m.width, height: m.height });
+      const t = { id: m.id, refId: m.refId, H: m.H, reset: m.reset, width: m.width, height: m.height };
+      if (globalThis.__SPREAD_TRACE) console.debug('SPREAD-T ' + JSON.stringify(t)); // E2E: Eingaben zum Nachspielen
+      this.spread.onTrack(t);
       if (this.spread.frameTransform(m.id)) this.lastTrackId = m.id;
       const now = performance.now();
-      if (m.reset && this.frameSeq > 5) this.resets.push(now);
+      // Leere Fläche (kaum Struktur): Langsamer hilft nicht, zurück zu den Karten
+      if (m.lost) this.lostSince ??= now;
+      else this.lostSince = null;
+      if (m.lost) this.lastLost = now;
+      // Neuanfang direkt nach einer leeren Strecke ist normal (neue Kartengruppe)
+      if (m.reset && this.frameSeq > 5 && !(now - (this.lastLost ?? -Infinity) < 1500)) this.resets.push(now);
       this.resets = this.resets.filter((t) => now - t < 2500);
       const blurry = !this.ocrAllowed();
-      this.ui.hint(this.resets.length >= 2 ? 'Langsamer bewegen' : blurry ? 'Unscharf – ruhiger halten' : null);
+      const empty = this.lostSince != null && now - this.lostSince > 700;
+      this.ui.hint(empty ? 'Hier fehlt Struktur – Kamera wieder über die Karten führen' : this.resets.length >= 2 ? 'Langsamer bewegen' : blurry ? 'Unscharf – ruhiger halten' : null);
+      if (this.debug && (m.reset || m.lost || m.lowTexture)) console.debug(`spread track #${m.id} ${m.reset ? 'NEU' : m.lost ? 'leer' : m.H ? 'ok' : 'fehlt'} Punkte=${m.features} Schwelle=${m.threshold} Segmente=${this.spread.segmentCount}`);
     } else {
       this.stack.onMotion(m.residual, m.ts, m.motion);
       if (this.debug) console.debug(`stack motion t=${Math.round(m.ts)} res=${(m.residual ?? -1).toFixed(1)} raw=${m.motion.toFixed(1)} H=${!!m.H}`);
@@ -256,10 +278,15 @@ export class Scanner {
 
   handleSpread(m) {
     const k = this.k;
-    const dets = m.detections.map((d) => ({
+    // Titel am Bildrand können abgeschnitten sein ("Lightning B" -> "Blightning"):
+    // beim Schwenken kommen sie gleich ganz ins Bild, erst dann lesen
+    const vw = this.video.videoWidth, vh = this.video.videoHeight;
+    const dets = m.detections.filter((d) => !vw || !clippedAtEdge(d.rect, vw, vh)).map((d) => ({
       ...d,
       rect: { cx: d.rect.cx * k, cy: d.rect.cy * k, w: d.rect.w * k, h: d.rect.h * k, angle: d.rect.angle },
     }));
+    if (this.debug && dets.length) console.debug(`spread read #${m.id} ` + dets.map((d) => `${d.name} "${d.text}" x=${Math.round(d.rect.cx)} w=${Math.round(d.rect.w)}`).join(' | '));
+    if (globalThis.__SPREAD_TRACE) console.debug('SPREAD-D ' + JSON.stringify({ id: m.id, dets }));
     const r = this.spread.onDetections(m.id, dets);
     if (!r.used) return;
     if (r.relocalized && this.debug) console.debug(`spread: neu ausgerichtet (${this.spread.stats.merged} Phantome verschmolzen)`);

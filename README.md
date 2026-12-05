@@ -100,6 +100,8 @@ python tests/e2e/make_videos.py tests/e2e/.cache   # erzeugt Testvideos aus Scry
 npm run build
 node tests/e2e/run.mjs stack tests/e2e/.cache
 node tests/e2e/run.mjs spread tests/e2e/.cache
+node tests/e2e/run.mjs spread-gap tests/e2e/.cache   # zwei Gruppen, leerer Filz dazwischen
+node tests/e2e/run.mjs spread-blank tests/e2e/.cache # dasselbe auf völlig glatter Fläche
 node tests/e2e/run.mjs list                        # Bedienung der Liste (ohne Video)
 ```
 
@@ -117,5 +119,6 @@ Der Workflow läuft zusätzlich jede Woche, damit neue Karten-Sets in der Namens
 
 - Die Erkennung hängt von Licht und Schärfe ab. Foils spiegeln stark, Licht von der Seite hilft.
 - Im Ausbreiten-Modus am besten ruhig und langsam schwenken. Reißt das Tracking ab, ordnet die App das neue Stück anhand wiedererkannter Karten wieder ein. Kleine Abweichungen korrigiert sie laufend über bekannte Karten. Für eine große Neuausrichtung braucht sie mindestens drei eindeutige Karten im Bild (Name nur einmal vorhanden, keine Standardländer). Reihen aus gleichen Karten, etwa Playsets in Spalten oder Länder, werden so nicht versehentlich aufeinandergelegt.
+- **Einfarbiger Untergrund** (Filz, Tischdecke, glatter Tisch): Zwischen den Karten findet die Kamera kaum Punkte zur Orientierung. Bei wenig Struktur wird das Tracking empfindlicher. Auf einer völlig leeren Fläche hält die App die letzte Position fest und zeigt „Hier fehlt Struktur“. Kommt die Kamera an dieselbe Stelle zurück, geht es nahtlos weiter. Erreicht sie eine neue Kartengruppe, ordnet die App sie über bekannte Karten ein. Passt die Gruppe nicht dazu, zählt sie die Gruppe für sich. Eine Karte mit einem schon bekannten Namen zählt dann zusätzlich, wenn ihre Nachbarn zeigen, dass sie woanders liegt („zwei verschiedene Karten liegen nicht am selben Platz“). Am zuverlässigsten ist eine Spielmatte oder ein gemusterter Untergrund. Grenzfall: Zwei völlig gleiche Gruppen weit auseinander auf leerer Fläche lassen sich nicht unterscheiden. Dann die Gruppen näher zusammenlegen oder nacheinander scannen („Neue Auslage“).
 - Die Liste lässt sich immer von Hand korrigieren.
 - Kartendaten von Scryfall. Magic: The Gathering ist eine Marke von Wizards of the Coast. Diese App steht in keiner Verbindung zu Wizards of the Coast, Scryfall oder Moxfield.

@@ -15,6 +15,18 @@ let prevGray = null; // letzter Frame (für Bewegungsmaß)
 let prevId = null;
 let failCount = 0;
 const MAX_FAILS = 3;
+// Ausbreiten-Modus auf einfarbigem Untergrund (Filz, Tischdecke):
+// - wenig Punkte -> FAST-Schwelle fürs nächste Bild senken (findet feine
+//   Struktur), dafür strengere Annahme der Bewegung
+// - "leere" Bilder (kaum Ecken bei normaler Schwelle, auch starke Unschärfe)
+//   werden nie Referenz, außer sie passen zur alten; das nächste Bild mit
+//   Struktur knüpft an die alte Referenz an (Kamera zurück an derselben
+//   Stelle) oder beginnt sofort neu (neue Stelle)
+const FAST_STEPS = [20, 12, 7];
+let fastIdx = 0;
+const MIN_FEATURES = 40;
+let lostStreak = 0;
+let fast20 = null; // Ecken bei normaler Schwelle zählen, während sie gesenkt ist
 let canvas = null;
 
 function post(msg) {
@@ -27,6 +39,8 @@ async function init(base, version) {
   if (self.cv instanceof Promise) self.cv = await self.cv;
   else if (!self.cv.Mat) await new Promise((r) => (self.cv.onRuntimeInitialized = r));
   orb = new cv.ORB(700);
+  fast20 = new cv.FastFeatureDetector();
+  fast20.setThreshold(FAST_STEPS[0]);
   matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
   ready = true;
   post({ type: 'ready' });
@@ -39,6 +53,26 @@ function resetRef() {
     ref = null;
   }
   failCount = 0;
+  lostStreak = 0;
+}
+
+// Ecken bei normaler Schwelle (Rauschen auf glatter Fläche zählt nicht)
+function cornerCount(gray, features, strict) {
+  if (!strict) return features;
+  const k = new cv.KeyPointVector();
+  fast20.detect(gray, k);
+  const n = k.size();
+  k.delete();
+  return n;
+}
+
+// FAST-Schwelle an die Punktzahl anpassen (nur im Ausbreiten-Modus)
+function adaptThreshold(features, adaptive) {
+  const before = fastIdx;
+  if (!adaptive) fastIdx = 0;
+  else if (features < 150 && fastIdx < FAST_STEPS.length - 1) fastIdx++;
+  else if (features > 500 && fastIdx > 0) fastIdx--;
+  if (fastIdx !== before) orb.setFastThreshold(FAST_STEPS[fastIdx]);
 }
 
 function sharpness(gray) {
@@ -138,11 +172,18 @@ function track(msg) {
   const kp = new cv.KeyPointVector();
   const desc = new cv.Mat();
   const noMask = new cv.Mat();
+  const threshold = FAST_STEPS[fastIdx];
   orb.detectAndCompute(gray, noMask, kp, desc);
   noMask.delete();
+  const features = kp.size();
+  adaptThreshold(features, !!msg.adaptive);
+  // Mit gesenkter Schwelle sind mehr Zufallspunkte dabei: strenger annehmen
+  const strict = threshold < FAST_STEPS[0];
+  const empty = !!msg.adaptive && cornerCount(gray, features, strict) < MIN_FEATURES;
+  if (msg.reset) resetRef();
 
   let H = null, inliers = 0, matches = 0;
-  if (ref && !msg.reset && desc.rows > 10 && ref.desc.rows > 10) {
+  if (ref && desc.rows > 10 && ref.desc.rows > 10) {
     const knn = new cv.DMatchVectorVector();
     matcher.knnMatch(ref.desc, desc, knn, 2);
     const src = [], dst = [];
@@ -171,7 +212,8 @@ function track(msg) {
         // Plausibilität: keine starke Verzerrung oder Spiegelung
         const det2 = a[0] * a[4] - a[1] * a[3];
         const persp = Math.abs(a[6]) + Math.abs(a[7]);
-        if (det2 > 0.4 && det2 < 2.5 && persp < 0.003 && inliers >= 10) H = a;
+        const enough = strict ? inliers >= 20 && inliers >= 0.3 * matches : inliers >= 10;
+        if (det2 > 0.4 && det2 < 2.5 && persp < 0.003 && enough) H = a;
       }
       s.delete(); d.delete(); mask.delete(); Hm.delete();
     }
@@ -181,18 +223,23 @@ function track(msg) {
   // Restbewegung nur bei lückenloser Kette (Referenz = vorheriger Frame);
   // sonst null (der Empfänger nimmt dann das unkompensierte Maß)
   const residual = H && refId === prevId ? residualMotion(gray, H) : null;
-  const features = kp.size();
   let reset = false;
+  let lost = false;
   if (H) {
     resetRef();
     ref = { id, kp, desc };
-    failCount = 0;
-  } else if (!ref || msg.reset || ++failCount >= MAX_FAILS) {
-    // Neue Referenz: Tracking-Kette reißt ab (neues Segment)
+  } else if (empty) {
+    // Nichts zum Orientieren: alte Referenz behalten, kein Fehlversuch
+    lost = true;
+    lostStreak++;
+    kp.delete();
+    desc.delete();
+  } else if (!ref || lostStreak > 0 || ++failCount >= MAX_FAILS) {
+    // Neue Referenz: Tracking-Kette reißt ab (neues Segment). Nach einer
+    // leeren Strecke sofort, wenn das Bild nicht an die alte Stelle passt
     resetRef();
     ref = { id, kp, desc };
     reset = true;
-    failCount = 0;
   } else {
     kp.delete();
     desc.delete();
@@ -200,7 +247,7 @@ function track(msg) {
   if (prevGray) prevGray.delete();
   prevGray = gray;
   prevId = id;
-  post({ type: 'track', id, ts: msg.ts, refId, reset, H, inliers, matches, sharpness: sharp, motion, residual, quads, width: w, height: h, features });
+  post({ type: 'track', id, ts: msg.ts, refId, reset, lost, lowTexture: strict, H, inliers, matches, sharpness: sharp, motion, residual, quads, width: w, height: h, features, threshold });
 }
 
 self.onmessage = async (e) => {
@@ -209,6 +256,8 @@ self.onmessage = async (e) => {
     if (msg.type === 'init') await init(msg.base, msg.version);
     else if (msg.type === 'reset') {
       resetRef();
+      fastIdx = 0;
+      orb?.setFastThreshold(FAST_STEPS[0]);
       // full: auch das Vergleichsbild verwerfen (nach einer Pause)
       if (msg.full) {
         prevGray?.delete();

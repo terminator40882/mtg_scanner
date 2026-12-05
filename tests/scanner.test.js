@@ -119,6 +119,68 @@ describe('Scanner: Pause im Menü', () => {
     expect(sc.dispatch).toHaveBeenCalledTimes(1);
   });
 
+  it('Titel am Bildrand (womöglich abgeschnitten) zählen im Ausbreiten-Modus nicht', () => {
+    const { sc, collection } = make();
+    sc.onVisionMessage(track(1));
+    const atEdge = ocrResult(1);
+    // "Lightning B" ganz rechts: hier als Sol Ring, der über den Rand ragt
+    atEdge.detections[0].rect = { cx: 1230, cy: 300, w: 110, h: 30, angle: 0 };
+    sc.onOcrMessage(atEdge);
+    expect(collection.get('Sol Ring')).toBe(0);
+    sc.onVisionMessage({ ...track(2), reset: false, refId: 1, H: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+    sc.onOcrMessage(ocrResult(2)); // weiter innen: zählt
+    expect(collection.get('Sol Ring')).toBe(1);
+  });
+
+  it('vollständiger Titel dicht am oberen Rand zählt', () => {
+    const { sc, collection } = make();
+    sc.onVisionMessage(track(1));
+    const top = ocrResult(1);
+    top.detections[0].rect = { cx: 600, cy: 12, w: 200, h: 30, angle: 0 };
+    sc.onOcrMessage(top);
+    expect(collection.get('Sol Ring')).toBe(1);
+  });
+
+  it('leere Fläche: Struktur-Hinweis statt "Langsamer bewegen"', () => {
+    const { sc } = make();
+    const hints = [];
+    sc.ui.hint = (h) => hints.push(h);
+    sc.frameSeq = 10;
+    let t = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => t);
+    const msg = (id, extra = {}) => ({ ...track(id), reset: false, refId: 1, ...extra });
+    sc.onVisionMessage(track(1));
+    for (const [id, at] of [[2, 100], [3, 400], [4, 900]]) {
+      t = at;
+      sc.onVisionMessage(msg(id, { lost: true }));
+    }
+    expect(hints.at(-1)).toMatch(/fehlt Struktur/);
+    // neue Kartengruppe nach der leeren Strecke: Neuanfänge sind hier normal
+    t = 1000;
+    sc.onVisionMessage(msg(5, { reset: true, refId: null }));
+    t = 1100;
+    sc.onVisionMessage(msg(6, { reset: true, refId: null }));
+    expect(hints.at(-1)).not.toBe('Langsamer bewegen');
+    // Abrisse mitten auf den Karten: weiterhin "Langsamer bewegen"
+    t = 5000;
+    sc.onVisionMessage(msg(7, { reset: true, refId: null }));
+    t = 5200;
+    sc.onVisionMessage(msg(8, { reset: true, refId: null }));
+    expect(hints.at(-1)).toBe('Langsamer bewegen');
+    now.mockRestore();
+  });
+
+  it('Bild-Auftrag an den Vision-Worker: Anpassung an wenig Struktur nur im Ausbreiten-Modus', async () => {
+    const { sc, video } = make();
+    sc.dispatch = Scanner.prototype.dispatch; // echtes dispatch, Bitmap als Attrappe
+    vi.stubGlobal('createImageBitmap', async () => ({ close() {} }));
+    sc.ocrAllowed = () => false;
+    sc.start();
+    video.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sc.vision.postMessage.mock.calls.at(-1)[0]).toMatchObject({ type: 'track', adaptive: true });
+  });
+
   it('vor dem Start: Pause und Fortsetzen starten keine Schleife', () => {
     const { sc, video } = make();
     sc.setPaused('list', true);
