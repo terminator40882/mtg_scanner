@@ -14,6 +14,12 @@ Tokens ("token:Goblin") werden nicht gezählt. Birds of Paradise ("Creature —
 Bird") und Forest ("Basic Land — Forest") prüfen, dass die Typzeile nicht als
 Kartenname gelesen wird (früher: "Creature Bond").
 
+  titles/:  Standbilder für den Titel-Benchmark (tests/e2e/titles.mjs): echte
+            Drucke, deren Regeltext, Flavor-Zuschreibung oder Typzeile einen
+            Kartennamen enthält, einzeln, eng im 2x2-Raster und aufgefächert,
+            in zwei Größen und leicht gedreht (titles/manifest.json)
+
+Karten: Name oder "Name|set|nummer" (bestimmter Druck).
 Die Kartenbilder werden zur Laufzeit von Scryfall geladen und nicht ins Repo
 eingecheckt. Nutzung: python tests/e2e/make_videos.py <ausgabe-ordner> [video ...]
 """
@@ -57,14 +63,23 @@ def expected(names):
     counts = {}
     for n in names:
         if not is_token(n):  # Tokens zählt die App nicht
+            n = card_name(n)
             counts[n] = counts.get(n, 0) + 1
     return counts
+
+
+def card_name(name):
+    return name.split("|")[0]
 
 
 def card_image(name):
     path = OUT / ("card-" + "".join(c for c in name if c.isalnum()) + ".jpg")
     if not path.exists():
-        if is_token(name):
+        if "|" in name:
+            _, st, num = name.split("|")
+            req = urllib.request.Request(f"https://api.scryfall.com/cards/{st}/{urllib.parse.quote(num)}", headers=HEADERS)
+            data = json.load(urllib.request.urlopen(req))
+        elif is_token(name):
             # aktueller Token-Rahmen ("Token Creature — Goblin")
             q = urllib.parse.urlencode({"q": f'!"{name[6:]}" t:token frame:2015 -is:fullart', "order": "released", "dir": "desc"})
             req = urllib.request.Request(f"https://api.scryfall.com/cards/search?{q}", headers=HEADERS)
@@ -259,6 +274,90 @@ def make_stack():
     print("stack:", len(frames), "Frames,", len(frames) / FPS, "s")
 
 
+# Titel-Benchmark: Karten, auf denen (außer im Titel) ein Kartenname steht
+TITLE_CARDS = [
+    "Omniscience|fdn|161",  # Flavor: —Jace Beleren
+    "Gravecrawler|fdc|104",  # —Liliana Vess
+    "Sol Ring|cmm|703",  # —Urza (Vanguard)
+    "Worship|8ed|57",  # —Serra (Vanguard)
+    "Shivan Dragon|dmr|135",  # Shiv (Ebene)
+    "Llanowar Elves",  # Llanowar (Ebene) in der Zuschreibung
+    "Valorous Steed|m21|42",  # Regeltext "Vigilance"
+    "Child of Night|m19|89",  # "Lifelink"
+    "Teferi's Wavecaster|m21|327",  # "Flash"
+    "Severed Legion|10e|177",  # "Fear"
+    "Flaring Pain|jud|89",  # "Flashback {R}"
+    "Kitchen Finks",  # "Persist"
+    "Forest|zen|249",  # Vollbild-Land
+    "Forest|m20|280",
+    "Island|m19|265",
+    "Forest",
+    "Ninja of the Deep Hours|c18|95",  # Typzeile "... Ninja"
+    "Phantasmal Bear|a25|69",  # "... Illusion"
+    "Ifnir Deadlands|hou|179",  # "Land — Desert"
+    "Lord of Atlantis",  # Inselwandel
+    "Bonecrusher Giant|eld|115",  # Abenteuer
+    "Fire // Ice|apc|128",  # Split
+    "Valakut Awakening|znr|174",  # MDFC (Moxfield: Name der Vorderseite)
+    "token:Goblin",
+    "Lightning Bolt|sld|2289",  # randlos
+    "Counterspell",
+    "Birds of Paradise",
+    "Serra Angel",
+]
+
+
+def make_titles():
+    out = OUT / "titles"
+    out.mkdir(exist_ok=True)
+    rng = np.random.default_rng(9)
+    random.seed(9)
+    manifest = []
+
+    def save(cards, layout, place):
+        k = len(manifest)
+        bg = (wood if k % 2 else felt)(W, H, k).convert("RGBA")
+        for name, (x, y, cw, rot) in zip(cards, place):
+            ch = round(cw * 936 / 672)
+            img = rounded(card_image(name).resize((cw, ch), Image.LANCZOS), max(6, cw // 20))
+            img = img.rotate(rot, expand=True, resample=Image.BICUBIC)
+            bg.alpha_composite(img, (int(x - img.width / 2), int(y - img.height / 2)))
+        f = f"{k:03d}-{layout}.png"
+        finish(bg.convert("RGB"), rng).save(out / f)
+        manifest.append({"file": f, "layout": layout, "cards": [card_name(c) for c in cards], "expected": expected(cards)})
+
+    for scale in (1.0, 0.62):
+        cw = round(600 * scale)
+        for name in TITLE_CARDS:
+            save([name], f"einzeln{int(scale * 100)}", [(W / 2, H / 2, cw, random.uniform(-3, 3))])
+        # 2x2 eng: Karten berühren sich
+        cw = round(350 * scale)
+        ch = round(cw * 936 / 672)
+        for i in range(0, len(TITLE_CARDS), 4):
+            group = TITLE_CARDS[i:i + 4]
+            rot = random.uniform(-2, 2)
+            place = [(W / 2 + (j % 2 - 0.5) * cw, H / 2 + (j // 2 - 0.5) * ch, cw, rot) for j in range(len(group))]
+            save(group, f"raster{int(scale * 100)}", place)
+    # Auslage wie im Ausbreiten-Modus: 3x4 kleine Karten mit Abstand
+    cw = 210
+    ch = round(cw * 936 / 672)
+    for i in range(0, len(TITLE_CARDS), 12):
+        group = TITLE_CARDS[i:i + 12]
+        place = [(W / 2 + (j % 3 - 1) * (cw + 18) + random.uniform(-6, 6), H / 2 + (j // 3 - 1.5) * (ch + 18) + random.uniform(-6, 6), cw, random.uniform(-4, 4)) for j in range(len(group))]
+        save(group, "auslage", place)
+    # Fächer: Karten überlappen, nur die Titelleisten sind zu sehen
+    cw = 560
+    ch = round(cw * 936 / 672)
+    for i in range(0, len(TITLE_CARDS), 5):
+        group = TITLE_CARDS[i:i + 5]
+        step = 0.13 * ch
+        y0 = H / 2 - (len(group) - 1) * step / 2
+        rot = random.uniform(-2, 2)
+        save(group, "faecher", [(W / 2, y0 + j * step, cw, rot) for j in range(len(group))])
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    print("titles:", len(manifest), "Bilder")
+
+
 if __name__ == "__main__":
     only = sys.argv[2:]  # optional: nur bestimmte Videos erzeugen
     jobs = {
@@ -266,6 +365,7 @@ if __name__ == "__main__":
         "stack": make_stack,
         "spread-gap": lambda: make_spread_gap("spread-gap", 2.5),
         "spread-blank": lambda: make_spread_gap("spread-blank", 0.0),
+        "titles": make_titles,
     }
     for key, job in jobs.items():
         if not only or key in only:

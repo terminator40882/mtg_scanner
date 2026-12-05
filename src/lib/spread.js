@@ -64,6 +64,11 @@ function pairTransform(a, b) {
   return [c, -s, b.x - (c * a.x - s * a.y), s, c, b.y - (s * a.x + c * a.y), 0, 0, 1];
 }
 
+// Name, der auch im Regeltext, in Typzeilen oder Zuschreibungen vorkommt, ohne
+// Nachweis, dass er hier als Titel steht (Typzeile darunter, Fächer): legt
+// keine Karte an und zählt nicht als gleichzeitig gesehen
+const unproven = (d) => !!d.risky && !d.layout;
+
 export class SpreadCounter {
   constructor(opts = {}) {
     this.opts = {
@@ -209,7 +214,7 @@ export class SpreadCounter {
 
     // Maximal gleichzeitig sichtbar (Untergrenze für die Anzahl)
     const perName = new Map();
-    for (const d of dets) if (this.isStrong(d)) perName.set(d.name, (perName.get(d.name) || 0) + 1);
+    for (const d of dets) if (this.isStrong(d) && !unproven(d)) perName.set(d.name, (perName.get(d.name) || 0) + 1);
     for (const [n, c] of perName) if (c > (this.maxSimultaneous.get(n) || 0)) this.maxSimultaneous.set(n, c);
 
     // Neu ausrichten: bekannte Karten ziehen die Kameraposition gerade
@@ -234,12 +239,14 @@ export class SpreadCounter {
     const trusted = verified || since < this.opts.freeTravel;
 
     for (const [di, inst] of assigned) {
-      this.updateInstance(inst, dets[di]);
+      // Ohne Lage-Nachweis (womöglich Regeltext oder Typzeile derselben Karte):
+      // bestätigt die Karte, verschiebt sie aber nicht
+      this.updateInstance(inst, dets[di], unproven(dets[di]));
       if (trusted) inst.anchoredHits++;
     }
     const seen = [...assigned.values()];
     dets.forEach((d, di) => {
-      if (assigned.has(di) || (hold instanceof Set && hold.has(d.k))) return;
+      if (assigned.has(di) || (hold instanceof Set && hold.has(d.k)) || unproven(d)) return;
       const inst = this.createInstance(d, seg);
       if (this.shock?.seg === seg && travel >= this.shock.travel) inst.shock = this.shock.id;
       inst.anchoredHits = trusted ? 1 : 0;
@@ -412,7 +419,7 @@ export class SpreadCounter {
   refinePose(dets, seg, since) {
     const lms = this.instances.filter((i) => i.seg === seg && i.confirmed && i.hits >= 2);
     if (lms.length < 2) return null;
-    const strong = dets.filter((d) => this.isStrong(d));
+    const strong = dets.filter((d) => this.isStrong(d) && !unproven(d));
     const o = this.opts;
 
     // Erkennung -> eindeutige Landmarke gleichen Namens im Radius; RANSAC über die Paare
@@ -584,8 +591,8 @@ export class SpreadCounter {
       }
   }
 
-  updateInstance(inst, d) {
-    const w = 1 / (inst.hits + 1);
+  updateInstance(inst, d, keepPlace = false) {
+    const w = keepPlace ? 0 : 1 / (inst.hits + 1);
     inst.x += (d.x - inst.x) * w;
     inst.y += (d.y - inst.y) * w;
     inst.unit += (d.unit - inst.unit) * w;

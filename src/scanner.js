@@ -306,7 +306,8 @@ export class Scanner {
     // Titel der obersten Karte: größte Schrift, horizontal im Bereich des Rahmens
     const cand = m.detections.filter((d) => d.rect.cx > g.x - g.w * 0.25 && d.rect.cx < g.x + g.w * 1.25);
     cand.sort((a, b) => b.rect.h - a.rect.h);
-    const det = cand[0] || null;
+    const top = cand[0] || null;
+    const det = top && top.risky && !top.layout ? { ...top, weak: true } : top;
     const counted = this.stack.onFrame(m.t ?? performance.now(), det);
     if (this.debug) console.debug(`stack read t=${Math.round(m.t)} ${det ? det.name + ' h=' + Math.round(det.rect.h) + ' cx=' + Math.round(det.rect.cx) : '-'} -> ${counted || ''} [${this.stack.status.state}]`);
     if (counted) {

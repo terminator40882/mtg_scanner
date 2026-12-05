@@ -334,4 +334,22 @@ describe('SpreadCounter: Härtetests', () => {
     };
     expect(exact(rows, many, seeds(10))).toBeGreaterThanOrEqual(6);
   });
+
+  it('Kartennamen im Regeltext und in der Typzeile legen keine Karte an', () => {
+    // "Flash" im Regeltext, "Forest" in der Typzeile einer Forest, "Island" im
+    // Erinnerungstext: gefährdet und ohne Lage-Nachweis. Gefährdete Titel
+    // (Länder) haben nur in 60 % der Lesungen einen Nachweis.
+    const names = ["Teferi's Wavecaster", 'Forest', 'Sol Ring', 'Forest', 'Lord of Atlantis', 'Island', 'Child of Night', 'Counterspell', 'Island', 'Opt', 'Forest', 'Ponder'];
+    const c = grid(names, 4);
+    const textNames = { "Teferi's Wavecaster": 'Flash', Forest: 'Forest', 'Lord of Atlantis': 'Island', 'Child of Night': 'Lifelink', Island: 'Island' };
+    const opts = { ...base, walk: 2, risky: ['Forest', 'Island', 'Flash', 'Lifelink'], layoutProb: 0.6, textNames };
+    const p = loops(snake(c, { step: 12 }), 3);
+    expect(exact(c, (seed) => simulate(c, p, { ...opts, seed }), seeds(8))).toBe(8);
+  });
+
+  it('gefährdete Namen ohne Lage-Nachweis allein zählen nicht', () => {
+    const c = grid(['Forest', 'Island', 'Sol Ring'], 3);
+    const sc = simulate(c, loops(snake(c, { step: 12 }), 2), { ...base, risky: ['Forest', 'Island'], layoutProb: 0 });
+    expect(counts(sc)).toEqual({ 'Sol Ring': 1 });
+  });
 });

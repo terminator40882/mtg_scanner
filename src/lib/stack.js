@@ -129,6 +129,9 @@ export class StackCounter {
       this.updateChange();
     }
     if (!name) return null;
+    // Ohne Lage-Nachweis (gefährdeter Name, womöglich Regeltext): zeigt nur an,
+    // dass die Karte noch daliegt, bestätigt aber keine Zählung
+    if (detection.weak) return null;
     const rect = detection.rect || null;
     this.reads.push({ name, t, rect });
     this.reads = this.reads.filter((r) => t - r.t <= this.opts.confirmWindow);

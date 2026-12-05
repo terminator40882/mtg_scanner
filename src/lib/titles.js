@@ -70,3 +70,87 @@ export function typeLineBelow(title, line) {
   const h = Math.max(title.h, 1);
   return v >= 3 * h && v <= 14 * h && Math.abs(u) <= 7 * h;
 }
+
+// Lage von Box o im Koordinatensystem des Titels t (u entlang der Schrift,
+// v nach unten, in Pixeln)
+function local(t, o) {
+  const c = Math.cos(t.angle), s = Math.sin(t.angle);
+  const dx = o.cx - t.cx, dy = o.cy - t.cy;
+  return { u: dx * c + dy * s, v: -dx * s + dy * c };
+}
+
+// Box direkt links oder rechts auf derselben Zeile (ähnliche Schrifthöhe,
+// Lücke kleiner als `maxGap` Höhen). Rückgabe: Index oder -1.
+// side: -1 links, +1 rechts
+export function sameLineNeighbor(boxes, i, side = -1, maxGap = 1.0) {
+  const b = boxes[i];
+  let best = -1, bestGap = Infinity;
+  for (let j = 0; j < boxes.length; j++) {
+    if (j === i) continue;
+    const o = boxes[j];
+    if (o.h < 0.7 * b.h || o.h > 1.4 * b.h || angleDiff(o.angle, b.angle) > 0.15) continue;
+    if (o.w < 1.2 * o.h) continue; // Manasymbole u. Ä.
+    const { u, v } = local(b, o);
+    if (Math.abs(v) > 0.4 * b.h) continue;
+    const gap = side < 0 ? -u - o.w / 2 - b.w / 2 : u - o.w / 2 - b.w / 2;
+    if (gap < -1.0 * b.h || gap > maxGap * b.h) continue; // Boxen überlappen etwas
+    if (gap < bestGap) [best, bestGap] = [j, gap];
+  }
+  return best;
+}
+
+// Nachweis, dass Box i der Titel einer Karte ist (für Namen, die auch im
+// Regeltext, in Typzeilen oder Zuschreibungen vorkommen). Gerechnet in
+// Titelhöhen h, linksbündig heißt: linke Kanten höchstens 1,5 h auseinander.
+//  'type': Typzeile 5–18 h darunter (18: Vollbild-Länder), ähnlich hoch,
+//          linksbündig, dazwischen das Kartenbild (keine Textzeile ab halber
+//          Titelhöhe; kleine Flecken im Bild zählen nicht)
+//  'fan':  ein weiterer Titel (Index in `titles`, mit Nachweis) 1,5–7 h
+//          darunter, linksbündig, ähnlich hoch, dazwischen nichts
+// titles: Indizes anderer erkannter Titel; proven: Set der Indizes mit Nachweis
+export function titleLayout(boxes, i, titles = [], proven = new Set()) {
+  const b0 = boxes[i];
+  const h = Math.max(b0.h, 1);
+  const left = -b0.w / 2;
+  // Kurze Titel ("Fire") haben einen ungenauen Winkel: dann gilt der Median
+  // der langen Textzeilen in der Nähe, sonst der der Vergleichszeile (in
+  // Leserichtung des Titels)
+  const short = b0.w < 3 * h;
+  const turn = (a) => a + Math.round((b0.angle - a) / Math.PI) * Math.PI;
+  let ref = null;
+  if (short) {
+    const near = boxes
+      .filter((o) => o.w >= 4 * o.h && o.h >= 0.6 * h && o.h <= 1.6 * h && angleDiff(o.angle, b0.angle) <= 0.3 && Math.hypot(o.cx - b0.cx, o.cy - b0.cy) <= 20 * h)
+      .map((o) => turn(o.angle))
+      .sort((a, c) => a - c);
+    if (near.length) ref = near[near.length >> 1];
+  }
+  const frame = (o) => (short ? { ...b0, angle: ref ?? turn(o.angle) } : b0);
+  const aligned = (o, p) => Math.abs(p.u - o.w / 2 - left) <= 1.5 * h;
+  // Textzeile zwischen v0 und v1, die den Titel deutlich überdeckt (nicht nur
+  // daneben liegende Karten oder Flecken im Bild, die ihn am Rand streifen)
+  const bandEmpty = (b, v0, v1, minH) =>
+    !boxes.some((p, k) => {
+      if (k === i || p.h < minH * h || p.w < 2 * p.h || angleDiff(p.angle, b.angle) > 0.2) return false;
+      const q = local(b, p);
+      const overlap = Math.min(q.u + p.w / 2, b.w / 2) - Math.max(q.u - p.w / 2, left);
+      return q.v > v0 && q.v < v1 && overlap > 0.5 * h;
+    });
+  for (let j = 0; j < boxes.length; j++) {
+    if (j === i) continue;
+    const o = boxes[j];
+    if (o.h < 0.6 * h || o.h > 1.6 * h || angleDiff(o.angle, b0.angle) > (short ? 0.3 : 0.15)) continue;
+    const b = frame(o);
+    const p = local(b, o);
+    if (p.v >= 5 * h && p.v <= 18 * h && aligned(o, p) && bandEmpty(b, 0.9 * h, p.v - 0.9 * h, 0.5)) return 'type';
+  }
+  for (const j of titles) {
+    if (j === i || !proven.has(j)) continue;
+    const o = boxes[j];
+    if (o.h < 0.75 * h || o.h > 1.33 * h || angleDiff(o.angle, b0.angle) > (short ? 0.3 : 0.15)) continue;
+    const b = o.w >= 3 * o.h ? frame(o) : b0;
+    const p = local(b, o);
+    if (p.v >= 1.5 * h && p.v <= 7 * h && aligned(o, p) && bandEmpty(b, 0.8 * h, p.v - 0.8 * h, 0.3)) return 'fan';
+  }
+  return null;
+}

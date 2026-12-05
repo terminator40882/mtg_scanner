@@ -132,11 +132,23 @@ describe('StackCounter – Härtetests', () => {
       t += 200;
       const res = 'res' in m ? m.res : 0;
       s.onMotion(res, t, m.raw ?? res ?? 0, !!m.blurry);
-      const c = s.onFrame(t, name ? { name, rect: m.rect ?? at(200) } : null);
+      const c = s.onFrame(t, name ? { name, rect: m.rect ?? at(200), weak: !!m.weak } : null);
       if (c) out.push(c);
     }
     return out;
   }
+
+  it('gefährdeter Name ohne Lage-Nachweis (Regeltext, Nahaufnahme) zählt nicht', () => {
+    // "Flash" aus dem Regeltext der Karte darunter, danach die Forest mit Typzeile
+    const weak = { weak: true };
+    const ev = [...rep(4, ['Flash', weak]), [null, { res: 30 }], [null, { res: 30 }], ...rep(2, ['Forest', weak]), ...rep(3, ['Forest'])];
+    expect(play(ev)).toEqual(['Forest']);
+  });
+
+  it('Lesungen ohne Nachweis halten die gezählte Karte fest (kein Wechsel durch Abwesenheit)', () => {
+    const ev = [...rep(3, ['Forest']), ...rep(6, ['Forest', { weak: true, res: 12 }]), ...rep(3, ['Forest'])];
+    expect(play(ev)).toEqual(['Forest']);
+  });
 
   it('Fehllesung A–B–A ohne Wechsel: B zählt nicht, A nicht doppelt', () => {
     const ev = [...rep(4, ['Counterspell']), ['Counterspell Ward'], ['Counterspell Ward'], ...rep(4, ['Counterspell'])];

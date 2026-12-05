@@ -127,10 +127,23 @@ function glitchPersp(px, py) {
 //  misread:    Anteil Lesungen mit falschem Namen aus misreadNames
 //  confuse:    systematische Verwechslung {from: Name, to: Name, p}
 //  dupBox:     Anteil Titel, die doppelt (leicht versetzt) erkannt werden
+//  risky:      gefährdete Namen (wie cards.json); ihre Titel-Lesungen haben nur
+//              mit Wahrscheinlichkeit layoutProb einen Lage-Nachweis
+//  textNames:  {Kartenname: Name} – zusätzliche Lesung eines gefährdeten Namens
+//              ohne Nachweis aus dem Textfeld der Karte (Regeltext, Typzeile)
 // Karten dürfen einen eigenen Winkel `a` haben (Karte gedreht hingelegt).
-export function detect(cards, P, r, { detectProb = 0.7, posNoise = 1, hNoise = 0, misread = 0, misreadNames = [], confuse = null, dupBox = 0 } = {}) {
+export function detect(cards, P, r, { detectProb = 0.7, posNoise = 1, hNoise = 0, misread = 0, misreadNames = [], confuse = null, dupBox = 0, risky = null, layoutProb = 1, textNames = null } = {}) {
   const dets = [];
   for (const c of cards) {
+    if (textNames?.[c.name] && r() < detectProb) {
+      const [fx, fy] = applyH(P, c.x, c.y + CARD_W * 0.3);
+      const [ax, ay] = applyH(P, c.x + 10, c.y + CARD_W * 0.3);
+      if (fx >= 30 && fx <= VIEW_W - 30 && fy >= 10 && fy <= VIEW_H - 10) {
+        const s = Math.hypot(ax - fx, ay - fy) / 10;
+        const name = textNames[c.name];
+        dets.push({ name, alias: name, score: 1, conf: 0.95, risky: true, layout: null, rect: { cx: fx, cy: fy, w: 40 * s, h: TITLE_H * 0.8 * s, angle: Math.atan2(ay - fy, ax - fx) } });
+      }
+    }
     // Titel sitzt oben auf der Karte (bei gedrehter Karte mitgedreht)
     const a = c.a || 0;
     const tx = c.x + Math.sin(a) * CARD_W * 0.6, ty = c.y - Math.cos(a) * CARD_W * 0.6;
@@ -151,6 +164,7 @@ export function detect(cards, P, r, { detectProb = 0.7, posNoise = 1, hNoise = 0
     }
     const h = TITLE_H * scale * (hNoise ? 1 + (r() - 0.5) * 2 * hNoise : 1);
     const det = { name, alias: name, score, conf, rect: { cx: fx + (r() - 0.5) * posNoise * 2, cy: fy + (r() - 0.5) * posNoise * 2, w: 60 * scale, h, angle } };
+    if (risky?.includes(name)) Object.assign(det, { risky: true, layout: r() < layoutProb ? 'type' : null });
     dets.push(det);
     if (dupBox && r() < dupBox) {
       const off = (0.1 + r() * 0.25) * CARD_W * scale;

@@ -3,7 +3,8 @@
 import { detInput, detSize, dbPostprocess, cropRect, bucketFor, recBatch, ctcDecode, REC_HEIGHT } from '../lib/ocr-core.js';
 import { selectTitleCandidates, typeLineBelow } from '../lib/titles.js';
 import { TypeLineFilter, typeLineRead } from '../lib/typeline.js';
-import { CardMatcher, isKeywordLine, similarity, normalize } from '../lib/matcher.js';
+import { CardMatcher, isKeywordLine, isKeywordCost, similarity, normalize } from '../lib/matcher.js';
+import { judgeTitles, plausibleRead } from '../lib/titlecheck.js';
 
 let ort = null;
 let det = null; // {session, fixed: bool}
@@ -11,6 +12,7 @@ let rec = null; // {sessions: Map(key -> session), fixed: bool, create(bucket)}
 let dict = null;
 let matcher = null;
 let typeFilter = null;
+let risky = new Set(); // Namen, die einen Lage-Nachweis brauchen (cards.json: risky)
 let backend = null;
 let probeText = '';
 let base = './';
@@ -194,6 +196,7 @@ async function init(msg) {
   const cards = await cardsRes.json();
   matcher = new CardMatcher(cards.cards);
   typeFilter = new TypeLineFilter(cards.typeWords);
+  risky = new Set((cards.risky || []).map(normalize));
   const info = await initBackend(msg.backend, msg.detShape);
   post({
     type: 'ready',
@@ -264,7 +267,10 @@ async function processFrame(msg) {
   // Typzeilen ("Creature — Goblin") sind keine Namen; merken, ob es ein Token ist
   const typeLines = new Map(); // k -> {token}
   const evalRead = (r, k) => {
-    if (!r || r.conf < 0.6 || isKeywordLine(r.text)) return null;
+    if (!r || r.conf < 0.6) return null;
+    // Schlüsselwort-Zeile ("Flying"), außer sie ist selbst ein Kartenname
+    // ("Flash"; der braucht dann den Lage-Nachweis); "Flashback {R}", "Equip 2"
+    if ((isKeywordLine(r.text) && !matcher.isExact(r.text)) || isKeywordCost(r.text)) return null;
     const tl = typeLineRead(typeFilter, matcher, r.text);
     if (tl) {
       const prev = typeLines.get(k);
@@ -272,7 +278,7 @@ async function processFrame(msg) {
       return null;
     }
     const m = matcher.match(r.text);
-    return m && m.accepted ? m : null;
+    return m && m.accepted && plausibleRead(r.text, m.alias) ? m : null;
   };
   const m1 = reads1.map((r, k) => evalRead(r, k));
   // Durchgang 2: um 180° gedreht, nur wo nötig (sicher gelesene Typzeilen nicht)
@@ -280,26 +286,24 @@ async function processFrame(msg) {
   const reads2 = need.length ? await runRec(need.map((k) => cropRect(regions[k].img, regions[k].local, { flip: true }))) : [];
   const t4 = performance.now();
 
-  let detections = [];
+  const items = [];
   cand.forEach((bi, k) => {
+    if (typeLines.has(k)) return;
     let best = m1[k] ? { m: m1[k], r: reads1[k], flipped: false } : null;
     const j = need.indexOf(k);
     if (j >= 0) {
       const m2 = evalRead(reads2[j], k);
       if (m2 && (!best || reads2[j].conf > best.r.conf)) best = { m: m2, r: reads2[j], flipped: true };
     }
-    if (!best || typeLines.has(k)) return;
-    const b = boxes[bi];
-    detections.push({
-      name: best.m.name,
-      alias: best.m.alias,
-      text: best.r.text,
-      score: best.m.score,
-      conf: best.r.conf,
-      flipped: best.flipped,
-      rect: { cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: best.flipped ? b.angle + Math.PI : b.angle },
-    });
+    // Lesung in normaler Richtung: zum Zusammensetzen zerteilter Titel
+    const text = reads1[k] && reads1[k].conf >= 0.6 ? reads1[k].text : null;
+    items.push({ bi, m: best?.m || null, r: best?.r || reads1[k], flipped: !!best?.flipped, text });
   });
+  // Zerteilte Titel zusammensetzen, Zeilenteile verwerfen, Lage-Nachweis anhängen
+  const typeLineIdx = new Set([...typeLines.keys()].map((k) => cand[k]));
+  const skip = msg.skip || [];
+  const known = skip.length ? boxes.flatMap((b, i) => (skip.some((s) => Math.hypot(s.cx - b.cx, s.cy - b.cy) < s.r) ? [i] : [])) : [];
+  let detections = judgeTitles(boxes, items, { matcher, risky, typeLineIdx, known });
   // Tokens ignorieren: Titel, unter dem auf derselben Karte eine Token-Typzeile
   // steht ("Token Creature — Goblin"), wird verworfen
   const tokenLines = [...typeLines].filter(([, v]) => v.token).map(([k]) => boxes[cand[k]]);
@@ -321,6 +325,7 @@ async function processFrame(msg) {
     lines: boxes.length,
     tokens,
     debugLines: msg.debug ? boxes.map((b, i) => ({ cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: b.angle, kind: typeIdx.has(i) ? 'type' : null })) : null,
+    debugReads: msg.debug ? cand.map((bi, k) => ({ i: bi, text: reads1[k]?.text, conf: reads1[k]?.conf, flipped: need.includes(k) ? reads2[need.indexOf(k)]?.text : undefined })) : null,
     candidates: cand.length,
     timings: { prep: t1 - t0, det: t2 - t1, post: t3 - t2, rec: t4 - t3, total: t4 - t0, recCount: cand.length + need.length },
     detShape: [dw, dh],

@@ -54,6 +54,10 @@ describe('CardMatcher (kleine Liste)', () => {
 
   it('bildet Rückseiten und Split-Hälften auf den Moxfield-Namen ab', () => {
     expect(m.match('Insectile Aberration').name).toBe('Delver of Secrets');
+    // Format aus build-cards.mjs: [Vorderseite, Rückseite]; beide Titel zählen
+    const dfc = new CardMatcher([['Valakut Awakening', 'Valakut Stoneforge']]);
+    expect(dfc.match('Valakut Awakening')?.name).toBe('Valakut Awakening');
+    expect(dfc.match('Valakut Stoneforge')?.name).toBe('Valakut Awakening');
     expect(m.match('Fire').name).toBe('Fire // Ice');
     expect(m.match('Ice').name).toBe('Fire // Ice');
   });

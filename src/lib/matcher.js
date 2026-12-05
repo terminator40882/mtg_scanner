@@ -24,6 +24,9 @@ export const KEYWORD_LINES = new Set(
   ],
 );
 
+// Kurze englische Wörter, die im Regeltext vor oder nach Kartennamen stehen
+const FUNCTION_WORDS = new Set(['a', 'an', 'the', 'or', 'of', 'to', 'in', 'on', 'at', 'as', 'by', 'if', 'is', 'it', 'be', 'up', 'no', 'so', 'do', 'and', 'for', 'x']);
+
 export function normalize(s) {
   return s
     .normalize('NFD')
@@ -90,9 +93,9 @@ export class CardMatcher {
     for (const entry of cards) {
       const output = entry[0];
       this.outputs.push(output);
-      const names = new Set(entry.length > 1 ? entry.slice(1) : entry);
-      // Bei Split-Karten wird der volle Name zusätzlich indexiert
-      if (entry.length > 1 && output.includes(' // ')) names.add(output);
+      // Ausgabename (Split-Karten: voller Name, doppelseitige: Vorderseite)
+      // und alle gedruckten Titel
+      const names = new Set(entry);
       for (const alias of names) {
         const norm = normalize(alias);
         if (!norm) continue;
@@ -148,15 +151,17 @@ export class CardMatcher {
     add(norm.replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd'), 0.02);
     // Nur kurze Müll-Wörter (≤ 2 Zeichen) abschneiden, und nur wenn ein
     // ausreichend langer Rest bleibt. Sonst würden Flavor-Zeilen wie
-    // "master of Shiv." als Karte "Shiv" erkannt.
+    // "master of Shiv." als Karte "Shiv" erkannt. Englische Füllwörter sind
+    // kein Müll, sondern Regeltext ("a Forest", "Mountain or", "to Lightning Bolt")
     const words = norm.split(' ');
     const keep = (v) => v.replace(/ /g, '').length >= 6;
     if (words.length >= 2) {
       const last = words[words.length - 1];
       const first = words[0];
-      if (last.length <= 2) add(words.slice(0, -1).join(' '), 0.03);
-      if (first.length <= 2) add(words.slice(1).join(' '), 0.03);
-      if (last.length <= 2 && first.length <= 2 && words.length >= 3) add(words.slice(1, -1).join(' '), 0.05);
+      const junk = (w) => w.length <= 2 && !FUNCTION_WORDS.has(w);
+      if (junk(last)) add(words.slice(0, -1).join(' '), 0.03);
+      if (junk(first)) add(words.slice(1).join(' '), 0.03);
+      if (junk(last) && junk(first) && words.length >= 3) add(words.slice(1, -1).join(' '), 0.05);
     }
     return [...out.entries()].filter(([v], i) => i === 0 || keep(v));
   }
@@ -214,4 +219,13 @@ export class CardMatcher {
 
 export function isKeywordLine(text) {
   return KEYWORD_LINES.has(normalize(text));
+}
+
+// Schlüsselwort mit Kosten oder Zahl: Regeltext ("Flashback {R}", "Equip 2",
+// "Crew 3", "Cycling {2}", "Ninjutsu {1}{U}"), nie ein Titel
+const COST_KEYWORDS =
+  'flashback|equip|crew|kicker|multikicker|cycling|\\w+cycling|ninjutsu|madness|evoke|buyback|echo|embalm|eternalize|unearth|dash|entwine|escape|foretell|morph|megamorph|disguise|transmute|overload|bestow|mutate|prototype|ward|reconfigure|channel|boast|plot|encore|scavenge|outlast|level up|suspend|replicate|retrace|surge|emerge|awaken|miracle|prowl|reinforce|fortify|recover|squad|offspring|craft|disturb|blitz|casualty|toxic|afflict|bloodthirst|fading|vanishing|amplify|modular|graft|bushido|rampage|annihilator|absorb|afterlife|fabricate|backup|bargain|spectacle|splice onto \\w+|station|tribute|renown|monstrosity|adapt|exhaust|harmonize|mobilize|sneak|warp';
+const KEYWORD_COST = new RegExp(`^(${COST_KEYWORDS})( (x|\\d+|[wubrgcsxp]{1,5}|\\d+[wubrgcsxp]{1,4}))+$`);
+export function isKeywordCost(text) {
+  return KEYWORD_COST.test(normalize(text));
 }

@@ -332,7 +332,8 @@ async function boot() {
   const cardsPromise = fetch(cardsUrl)
     .then((r) => r.json())
     .then((d) => {
-      matcher = new CardMatcher(d.cards);
+      // manuelle Eingabe: auch Vanguard-, Ebenen- und Komplott-Karten
+      matcher = new CardMatcher([...d.cards, ...(d.extra || []).map((n) => [n])]);
       $('about').textContent = `${d.cards.length.toLocaleString('de')} Kartennamen (Stand ${d.updated.slice(0, 10)}) · App-Build ${__BUILD_DATE__} · Kartendaten: Scryfall · OCR: PaddleOCR (Apache-2.0)`;
     });
   step(25, 'Lade Texterkennung (einmalig ~15–35 MB) …');
