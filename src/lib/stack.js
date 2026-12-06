@@ -6,7 +6,8 @@
 //                      einem Kartenwechsel erneut zählen
 // Gezählt wird nach `confirmReads` übereinstimmenden Lesungen innerhalb von
 // `confirmWindow` ms, deren Titel an derselben Stelle im Bild steht (eine
-// Karte, die gerade weggezogen wird, bestätigt also nichts).
+// Karte, die gerade weggezogen wird, bestätigt also nichts). Bei langsamer OCR
+// (z. B. ohne GPU) wächst das Fenster mit dem Abstand der OCR-Ergebnisse.
 //
 // Ein Kartenwechsel liegt vor, wenn
 //  (a) sich das Bild in der Mitte stark verändert hat, nachdem die
@@ -66,6 +67,8 @@ export class StackCounter {
     this.absentSince = null;
     this.lastMotionT = -Infinity; // Zeitpunkt der letzten deutlichen Bewegung
     this.settling = false; // gezählt in Bewegung, noch kein ruhiges Bild seitdem
+    this.frameTs = []; // Zeit des letzten OCR-Ergebnisses
+    this.gaps = []; // Abstände der letzten OCR-Ergebnisse (ms)
     this.motionHist = []; // [{t, residual, value}] der letzten Sekunden
     this.resetChange();
   }
@@ -131,6 +134,9 @@ export class StackCounter {
   // Ergebnis eines OCR-Frames. detection: {name, rect?} oder null (kein Titel).
   // Rückgabe: Name, wenn gezählt werden soll, sonst null.
   onFrame(t, detection) {
+    if (this.frameTs.length && t > this.frameTs.at(-1)) this.gaps.push(t - this.frameTs.at(-1));
+    if (this.gaps.length > 8) this.gaps.shift();
+    this.frameTs = [t];
     this.lastT = Math.max(this.lastT, t);
     const name = detection?.name || null;
     if (this.state === 'counted') {
@@ -155,7 +161,7 @@ export class StackCounter {
     if (detection.weak) return null;
     const rect = detection.rect || null;
     this.reads.push({ name, t, rect });
-    this.reads = this.reads.filter((r) => t - r.t <= this.opts.confirmWindow);
+    this.reads = this.reads.filter((r) => t - r.t <= this.confirmWindow());
 
     const counted = this.state === 'counted';
     const mayCount = !counted || name !== this.current || this.changeSeen;
@@ -181,6 +187,14 @@ export class StackCounter {
     if (!consistent(same.slice(-need))) return null;
     this.count(name, t, rect);
     return name;
+  }
+
+  // Zwei Lesungen dürfen so weit auseinanderliegen: mindestens confirmWindow,
+  // bei langsamer OCR das 2,5-Fache des üblichen Abstands der Ergebnisse
+  confirmWindow() {
+    if (!this.gaps.length) return this.opts.confirmWindow;
+    const g = [...this.gaps].sort((a, b) => a - b)[this.gaps.length >> 1];
+    return Math.max(this.opts.confirmWindow, Math.min(4000, 2.5 * g));
   }
 
   count(name, t, rect = null) {

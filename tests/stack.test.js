@@ -174,6 +174,22 @@ describe('StackCounter – Härtetests', () => {
     expect(out).toEqual(['Flaring Pain']);
   });
 
+  it('langsame OCR (ein Ergebnis alle 2,2 s): ruhige Karte zählt, wandernde nicht', () => {
+    const slow = (reads) => {
+      const s = new StackCounter();
+      const out = [];
+      reads.forEach(([name, cx], i) => {
+        const t = 6400 + i * 2200;
+        s.onMotion(1, t);
+        const c = s.onFrame(t, name ? { name, rect: at(cx) } : null);
+        if (c) out.push(c);
+      });
+      return out;
+    };
+    expect(slow([['Counterspell', 218], ['Counterspell', 216], ['Counterspell', 217]])).toEqual(['Counterspell']);
+    expect(slow([['Counterspell', 120], ['Counterspell', 260], ['Counterspell', 400]])).toEqual([]);
+  });
+
   it('Lesungen ohne Nachweis halten die gezählte Karte fest (kein Wechsel durch Abwesenheit)', () => {
     const ev = [...rep(3, ['Forest']), ...rep(6, ['Forest', { weak: true, res: 12 }]), ...rep(3, ['Forest'])];
     expect(play(ev)).toEqual(['Forest']);
