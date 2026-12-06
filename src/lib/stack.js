@@ -13,8 +13,9 @@
 //      Kamerabewegung herausgerechnet wurde (Karte wird weggezogen; bloßes
 //      Wackeln des Handys zählt nicht). Nötig ist ein sehr starker Ausschlag
 //      oder zwei deutliche kurz hintereinander, oder
-//  (b) der Titel für ≥ `absenceMs` nicht mehr gelesen wurde und es dabei
-//      Bewegung gab (Hand verdeckt die Karte).
+//  (b) der Titel für ≥ `absenceMs` und in ≥ `absenceReads` Lesungen
+//      hintereinander nicht mehr gelesen wurde und es dabei Bewegung gab
+//      (Hand verdeckt die Karte; eine einzelne verpasste Lesung reicht nicht).
 // Danach muss derselbe Name erneut stabil gelesen werden, und zwar NACH dem
 // Ende der Bewegung. Ein anderer Name zählt sofort (nach Bestätigung).
 //
@@ -42,6 +43,7 @@ export class StackCounter {
       confirmReads: 2,
       confirmWindow: 1500,
       absenceMs: 250,
+      absenceReads: 2,
       motionThreshold: 10, // ab hier gilt ein Bild als "in Bewegung"
       changeThreshold: 14, // Restbewegung (nach Kompensation) für Fall (a)
       changeWindow: 1000, // zwei Ausschläge innerhalb dieser Zeit
@@ -73,6 +75,7 @@ export class StackCounter {
     this.changeSeen = false;
     this.changeKind = null; // 'single' | 'double' | 'absence'
     this.sharpMiss = false; // Titel fehlte in einem scharfen Bild
+    this.misses = 0; // Lesungen ohne die gezählte Karte in Folge
   }
 
   // Bewegungsmaß vom Vision-Worker.
@@ -116,7 +119,7 @@ export class StackCounter {
 
   updateChange() {
     if (this.state !== 'counted' || (this.changeSeen && this.changeKind !== 'single')) return;
-    if (this.absentSince === null || this.lastT - this.lastSeen < this.opts.absenceMs) return;
+    if (this.absentSince === null || this.lastT - this.lastSeen < this.opts.absenceMs || this.misses < this.opts.absenceReads) return;
     const o = this.opts;
     // Bewegung nach Kompensation, oder Rohbewegung und ein scharfes Bild in der Zeit ohne Titel
     if (this.residualSinceCount >= o.motionThreshold || (this.motionSinceCount >= o.motionThreshold && this.sharpMiss)) this.see('absence');
@@ -130,9 +133,13 @@ export class StackCounter {
     if (this.state === 'counted') {
       if (name === this.current) {
         this.lastSeen = t;
-        if (!this.changeSeen) this.absentSince = null;
+        if (!this.changeSeen) {
+          this.absentSince = null;
+          this.misses = 0;
+        }
       } else {
         if (this.absentSince === null) this.absentSince = t;
+        this.misses++;
         // Bewegungsmessung zum selben Bild: war es scharf?
         const m = this.motionHist.filter((x) => x.t <= t).at(-1);
         if (m && !m.blurry) this.sharpMiss = true;

@@ -154,6 +154,26 @@ describe('StackCounter – Härtetests', () => {
     expect(play(swap)).toEqual(['Island', 'Flaring Pain', 'Flaring Pain']);
   });
 
+  it('Wackeln nach dem Liegen und eine einzelne verpasste Lesung sind kein Wechsel', () => {
+    // Zeitverlauf aus einem E2E-Lauf (OCR alle 200–400 ms): [t, Restbewegung, Lesung]
+    // (undefined: keine OCR-Lesung zu dieser Bewegungsmessung, null: kein Titel)
+    const tl = [[33030, 1.5, 'Island'], [33630, 41.7, null], [33830, 17.5, 'Flaring Pain'], [34030, 30.1], [34230, 20.7, 'Flaring Pain'], [34430, 12.0, 'Flaring Pain'], [34630, 1.7, 'Flaring Pain'], [34830, 11.5], [35030, 4.9, null], [35230, 2.5, 'Flaring Pain'], [35430, 1.4], [35630, 1.3, 'Flaring Pain'], [36030, 0.8, 'Flaring Pain'], [36230, 1.0, 'Flaring Pain']];
+    const s = new StackCounter();
+    const out = [];
+    for (const t of [31000, 31400, 31800, 32200]) {
+      s.onMotion(1, t);
+      s.onFrame(t, { name: 'Island', rect: at(200) });
+    }
+    for (const [t, res, read] of tl) {
+      s.onMotion(res, t);
+      if (read !== undefined) {
+        const c = s.onFrame(t, read ? { name: read, rect: at(200) } : null);
+        if (c) out.push(c);
+      }
+    }
+    expect(out).toEqual(['Flaring Pain']);
+  });
+
   it('Lesungen ohne Nachweis halten die gezählte Karte fest (kein Wechsel durch Abwesenheit)', () => {
     const ev = [...rep(3, ['Forest']), ...rep(6, ['Forest', { weak: true, res: 12 }]), ...rep(3, ['Forest'])];
     expect(play(ev)).toEqual(['Forest']);
