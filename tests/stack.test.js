@@ -145,6 +145,15 @@ describe('StackCounter – Härtetests', () => {
     expect(play(ev)).toEqual(['Forest']);
   });
 
+  it('gezählt, während die Karte noch rutscht: Nachschwingen und eine leere Lesung sind kein Wechsel', () => {
+    // aus einem E2E-Lauf: Restbewegung 13 und 11,5 nach der Zählung, dazu ein Bild ohne Titel
+    const ev = [...rep(3, ['Island']), [null, { res: 40 }], ['Flaring Pain', { res: 40 }], ['Flaring Pain', { res: 40 }], ['Flaring Pain', { res: 13 }], [null, { res: 11.5 }], [null, { res: 11 }], [null, { res: 4 }], ...rep(4, ['Flaring Pain'])];
+    expect(play(ev)).toEqual(['Island', 'Flaring Pain']);
+    // Ein deutlicher Tausch gegen eine gleiche Karte zählt auch beim Nachschwingen
+    const swap = [...rep(3, ['Island']), [null, { res: 40 }], ['Flaring Pain', { res: 40 }], ['Flaring Pain', { res: 40 }], [null, { res: 45 }], [null, { res: 50 }], [null, { res: 2 }], ...rep(4, ['Flaring Pain'])];
+    expect(play(swap)).toEqual(['Island', 'Flaring Pain', 'Flaring Pain']);
+  });
+
   it('Lesungen ohne Nachweis halten die gezählte Karte fest (kein Wechsel durch Abwesenheit)', () => {
     const ev = [...rep(3, ['Forest']), ...rep(6, ['Forest', { weak: true, res: 12 }]), ...rep(3, ['Forest'])];
     expect(play(ev)).toEqual(['Forest']);

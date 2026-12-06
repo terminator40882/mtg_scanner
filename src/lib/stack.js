@@ -27,6 +27,9 @@
 //    Stelle steht, war Geraderücken, kein Wechsel.
 //  - Fall (b) braucht Bewegung nach Kompensation oder ein scharfes Bild ohne
 //    Titel: Fehlt der Titel nur in verwackelten Bildern, war es Unschärfe.
+//  - Gezählt, während die Karte noch in Bewegung war: Bis zum ersten ruhigen
+//    Bild ist schwächere Bewegung das Nachschwingen derselben Karte und
+//    zählt für keinen Wechsel (nur ein deutlicher Ausschlag zählt).
 //
 // Zeiten: t der OCR-Lesung und t der Bewegungsmessung beziehen sich auf den
 // Aufnahmezeitpunkt des Kamerabilds. Die Ergebnisse kommen aber zeitversetzt
@@ -58,6 +61,7 @@ export class StackCounter {
     this.lastT = 0;
     this.absentSince = null;
     this.lastMotionT = -Infinity; // Zeitpunkt der letzten deutlichen Bewegung
+    this.settling = false; // gezählt in Bewegung, noch kein ruhiges Bild seitdem
     this.motionHist = []; // [{t, residual, value}] der letzten Sekunden
     this.resetChange();
   }
@@ -86,6 +90,13 @@ export class StackCounter {
   }
 
   applyMotion(t, residual, value) {
+    if (this.settling) {
+      if (value < this.opts.motionThreshold) {
+        this.settling = false;
+        return;
+      }
+      if ((residual ?? 0) < this.opts.changeThreshold) return;
+    }
     this.motionSinceCount = Math.max(this.motionSinceCount, value);
     if (residual != null) this.residualSinceCount = Math.max(this.residualSinceCount, residual);
     const { changeThreshold, changeWindow } = this.opts;
@@ -172,6 +183,9 @@ export class StackCounter {
     this.absentSince = null;
     this.reads = [];
     this.resetChange();
+    // Noch in Bewegung, als das Bild aufgenommen wurde: Karte schwingt nach
+    const at = this.motionHist.filter((m) => m.t <= t).at(-1);
+    this.settling = !!at && t - at.t <= 500 && at.value >= this.opts.motionThreshold;
     // Bewegung, die nach der Aufnahme dieses Bildes gemessen wurde, zählt schon
     for (const m of this.motionHist) if (m.t > t) this.applyMotion(m.t, m.residual, m.value);
   }
