@@ -209,11 +209,15 @@ function track(msg) {
       if (!Hm.empty()) {
         for (let i = 0; i < mask.rows; i++) inliers += mask.data[i] ? 1 : 0;
         const a = Array.from(Hm.data64F);
-        // Plausibilität: keine starke Verzerrung oder Spiegelung
+        // Plausibilität von Bild zu Bild: keine große Drehung (auch keine
+        // 180°-Verwechslung, z. B. bei sich wiederholendem Muster), kein großer
+        // Maßstabssprung, keine starke Perspektive (bei echter Handbewegung
+        // alles winzig: < 0,02 rad, < 1 %)
         const det2 = a[0] * a[4] - a[1] * a[3];
-        const persp = Math.abs(a[6]) + Math.abs(a[7]);
+        const rot = Math.atan2(a[3] - a[1], a[0] + a[4]);
+        const persp = (Math.abs(a[6]) + Math.abs(a[7])) * Math.max(w, h);
         const enough = strict ? inliers >= 20 && inliers >= 0.3 * matches : inliers >= 10;
-        if (det2 > 0.4 && det2 < 2.5 && persp < 0.003 && enough) H = a;
+        if (a[0] + a[4] > 0 && Math.abs(rot) <= 0.6 && det2 > 0.4 && det2 < 2.5 && persp <= 0.5 && enough) H = a;
       }
       s.delete(); d.delete(); mask.delete(); Hm.delete();
     }

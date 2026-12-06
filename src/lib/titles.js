@@ -73,7 +73,7 @@ export function typeLineBelow(title, line) {
 
 // Lage von Box o im Koordinatensystem des Titels t (u entlang der Schrift,
 // v nach unten, in Pixeln)
-function local(t, o) {
+export function local(t, o) {
   const c = Math.cos(t.angle), s = Math.sin(t.angle);
   const dx = o.cx - t.cx, dy = o.cy - t.cy;
   return { u: dx * c + dy * s, v: -dx * s + dy * c };

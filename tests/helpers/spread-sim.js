@@ -116,7 +116,7 @@ export function simulate(cards, path, opts = {}) {
   return sc;
 }
 
-function glitchPersp(px, py) {
+export function glitchPersp(px, py) {
   const T = matMul(matMul([1, 0, VIEW_W / 2, 0, 1, VIEW_H / 2, 0, 0, 1], [1, 0, 0, 0, 1, 0, px, py, 1]), [1, 0, -VIEW_W / 2, 0, 1, -VIEW_H / 2, 0, 0, 1]);
   return T;
 }
@@ -131,8 +131,12 @@ function glitchPersp(px, py) {
 //              mit Wahrscheinlichkeit layoutProb einen Lage-Nachweis
 //  textNames:  {Kartenname: Name} – zusätzliche Lesung eines gefährdeten Namens
 //              ohne Nachweis aus dem Textfeld der Karte (Regeltext, Typzeile)
+//  echoNames:  Karten, deren Name am Ende der eigenen Typzeile noch einmal
+//              gelesen wird ("Basic Land — Forest"), mit gefälschtem Nachweis
+//              (der Titel der Karte darunter sieht wie eine Typzeile aus);
+//              echoAt: Lage [rechts, tiefer] relativ zum Titel in Kartenbreiten
 // Karten dürfen einen eigenen Winkel `a` haben (Karte gedreht hingelegt).
-export function detect(cards, P, r, { detectProb = 0.7, posNoise = 1, hNoise = 0, misread = 0, misreadNames = [], confuse = null, dupBox = 0, risky = null, layoutProb = 1, textNames = null } = {}) {
+export function detect(cards, P, r, { detectProb = 0.7, posNoise = 1, hNoise = 0, misread = 0, misreadNames = [], confuse = null, dupBox = 0, risky = null, layoutProb = 1, textNames = null, echoNames = null, echoAt = [0.55, 0.75] } = {}) {
   const dets = [];
   for (const c of cards) {
     if (textNames?.[c.name] && r() < detectProb) {
@@ -147,6 +151,15 @@ export function detect(cards, P, r, { detectProb = 0.7, posNoise = 1, hNoise = 0
     // Titel sitzt oben auf der Karte (bei gedrehter Karte mitgedreht)
     const a = c.a || 0;
     const tx = c.x + Math.sin(a) * CARD_W * 0.6, ty = c.y - Math.cos(a) * CARD_W * 0.6;
+    if (echoNames?.includes(c.name) && r() < detectProb) {
+      const ex = tx + (Math.cos(a) * echoAt[0] - Math.sin(a) * echoAt[1]) * CARD_W;
+      const ey = ty + (Math.sin(a) * echoAt[0] + Math.cos(a) * echoAt[1]) * CARD_W;
+      const [gx, gy] = applyH(P, ex, ey);
+      const [hx, hy] = applyH(P, ex + Math.cos(a) * 10, ey + Math.sin(a) * 10);
+      const s = Math.hypot(hx - gx, hy - gy) / 10;
+      if (gx >= 30 && gx <= VIEW_W - 30 && gy >= 10 && gy <= VIEW_H - 10)
+        dets.push({ name: c.name, alias: c.name, score: 1, conf: 0.95, risky: true, layout: 'type', rect: { cx: gx + (r() - 0.5) * posNoise * 2, cy: gy + (r() - 0.5) * posNoise * 2, w: 40 * s, h: TITLE_H * s, angle: Math.atan2(hy - gy, hx - gx) } });
+    }
     const [fx, fy] = applyH(P, tx, ty);
     if (fx < 30 || fx > VIEW_W - 30 || fy < 10 || fy > VIEW_H - 10) continue;
     if (r() > detectProb) continue;

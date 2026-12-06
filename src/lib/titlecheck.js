@@ -6,7 +6,7 @@
 // ("Basic Land — Forest") oder als Kosten-Zeile ("Flashback {R}"). Hier wird
 // verworfen, was nach Lesung oder Lage kein Titel sein kann, und jeder
 // Erkennung ein Lage-Nachweis angehängt (siehe titleLayout).
-import { sameLineNeighbor, titleLayout } from './titles.js';
+import { local, sameLineNeighbor, titleLayout } from './titles.js';
 import { normalize } from './matcher.js';
 
 // Rohtext einer Lesung, die einen Namen getroffen hat: Titel tragen weder
@@ -44,6 +44,18 @@ function typeLineLeft(boxes, i, typeLineIdx) {
     if (gap > -0.5 * b.h && gap < 12 * b.h) return true;
   }
   return false;
+}
+
+// Ende der Typzeile derselben Karte ("Basic Land — Forest" unter "Forest"):
+// gleicher Name 5–15 Titelhöhen tiefer und 3–9 nach rechts versetzt (innerhalb
+// der Karte). Aufgefächerte gleiche Karten stehen dagegen linksbündig
+// untereinander, die schräg anliegende gleiche Karte eine Kartenbreite (11 h)
+// weiter rechts.
+export function typeLineEcho(title, other) {
+  const h = Math.max(title.h, 1);
+  const p = local(title, other);
+  const leftShift = p.u - other.w / 2 + title.w / 2;
+  return p.v >= 5 * h && p.v <= 15 * h && leftShift >= 3 * h && leftShift <= 9 * h;
 }
 
 // Rechteck über zwei Boxen derselben Zeile (a links, b rechts)
@@ -93,7 +105,16 @@ export function judgeTitles(boxes, items, { matcher, risky = new Set(), typeLine
     if (d.merged !== undefined) g[d.merged] = { ...g[d.merged], h: 0 };
   }
   // Teil einer längeren Zeile: direkt links steht weiterer Text derselben Höhe
-  const keep = found.filter((d) => sameLineNeighbor(g, d.bi, -1, 1.0) < 0 && !typeLineLeft(g, d.bi, typeLineIdx));
+  const lines = found.filter((d) => sameLineNeighbor(g, d.bi, -1, 1.0) < 0 && !typeLineLeft(g, d.bi, typeLineIdx));
+  // Ende der Typzeile einer gleichnamigen Karte (nur gefährdete Namen stehen
+  // in Typzeilen); ein Echo selbst ist kein Titel, der eins wirft
+  const isRisky = (d) => risky.has(normalize(d.m.alias));
+  const echo = new Set();
+  const m = Math.atan2(lines.reduce((a, d) => a + Math.sin(d.rect.angle || 0), 0), lines.reduce((a, d) => a + Math.cos(d.rect.angle || 0), 0));
+  const down = (d) => -d.rect.cx * Math.sin(m) + d.rect.cy * Math.cos(m);
+  for (const d of [...lines].sort((a, b) => down(a) - down(b)))
+    if (isRisky(d) && lines.some((t) => t !== d && !echo.has(t) && t.m.name === d.m.name && typeLineEcho(t.rect, d.rect))) echo.add(d);
+  const keep = lines.filter((d) => !echo.has(d));
   // Lage-Nachweis; aufgefächerte Titel erben ihn vom darunterliegenden
   const titles = [...keep.map((d) => d.bi), ...known];
   const proven = new Set(known);

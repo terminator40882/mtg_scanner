@@ -121,6 +121,24 @@ describe('judgeTitles', () => {
     expect(got[0].rect.cy).toBe(100);
   });
 
+  it('Vollbild-Land: "Forest" am Ende der Typzeile tief unter dem Titel ist kein zweiter Titel', () => {
+    // Titel; 9 h tiefer und 7 h weiter rechts "Forest" (Typzeile, deren Anfang
+    // nicht gelesen wurde); darunter der Titel der nächsten Karte
+    const boxes = [box(40, 100, 80), box(180, 280, 80), box(40, 420, 200)];
+    expect(judge(boxes, [[0, 'Forest'], [1, 'Forest']]).map((d) => d.rect.cy)).toEqual([100]);
+  });
+
+  it('gleiche Länder aufgefächert oder schräg anliegend bleiben alle Titel', () => {
+    const fan = [box(40, 100, 80), box(40, 160, 80), box(40, 220, 80), box(40, 400, 200)];
+    expect(judge(fan, [[0, 'Forest'], [1, 'Forest'], [2, 'Forest']])).toHaveLength(3);
+    // schräg anliegend: eine Kartenbreite (11 h) rechts, 13 h tiefer
+    const diag = [box(40, 100, 80), box(260, 360, 80), box(40, 280, 200), box(260, 540, 200)];
+    expect(judge(diag, [[0, 'Forest'], [1, 'Forest']])).toHaveLength(2);
+    // Kette: Echo der oberen Karte, darunter schräg die nächste Forest
+    const chain = [box(40, 100, 80), box(180, 280, 80), box(260, 400, 80), box(40, 420, 200), box(260, 580, 200)];
+    expect(judge(chain, [[0, 'Forest'], [1, 'Forest'], [2, 'Forest']]).map((d) => d.rect.cy)).toEqual([100, 400]);
+  });
+
   it('zerteilter Titel "Flaring" | "Pain" wird zusammengesetzt', () => {
     const boxes = [box(40, 100, 90), box(136, 100, 50), box(40, 280, 200)];
     const got = judge(boxes, [[0, 'Flaring'], [1, 'Pain']]);

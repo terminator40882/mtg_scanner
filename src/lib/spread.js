@@ -64,6 +64,54 @@ function pairTransform(a, b) {
   return [c, -s, b.x - (c * a.x - s * a.y), s, c, b.y - (s * a.x + c * a.y), 0, 0, 1];
 }
 
+// Bewegung zum Bezugsbild, die keine Handbewegung sein kann: große Drehung
+// (auch 180°-Verwechslung), gespiegelt, extremer Maßstabssprung oder starke
+// Perspektive. Kommt vor, wenn das Tracking zwei unzusammenhängende Bilder
+// verknüpft; wird wie ein Abriss behandelt (neues Segment, Wiedereinfügen
+// über Karten). Zweite Absicherung, der Vision-Worker prüft enger.
+export function plausibleStep(H, w = 640, h = 360) {
+  const det = H[0] * H[4] - H[1] * H[3];
+  const rot = Math.atan2(H[3] - H[1], H[0] + H[4]);
+  const persp = (Math.abs(H[6]) + Math.abs(H[7])) * Math.max(w, h);
+  return H[0] + H[4] > 0 && Math.abs(rot) <= 0.6 && det >= 0.2 && det <= 5 && persp <= 0.5;
+}
+
+// Liegt (x, y) dort, wo auf der Karte mit dem Titel t die Typzeile endet
+// ("Basic Land — Forest")? t: {x, y, unit}, theta: Leserichtung des Titels.
+// Gerechnet in Kartenbreiten: 0,15–0,8 rechts vom Titel (innerhalb der
+// Karte), 0,55–1,38 tiefer (normaler Rahmen ~0,7, Vollbild ~1,3). Die schräg
+// anliegende gleiche Karte (~1 Breite rechts, ~1,4 tiefer) liegt außerhalb.
+function inTypeLine(t, theta, x, y) {
+  if (theta == null) return false;
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const dx = x - t.x, dy = y - t.y;
+  const u = (dx * c + dy * s) / t.unit, v = (-dx * s + dy * c) / t.unit;
+  return u >= 0.15 && u <= 0.8 && v >= 0.55 && v <= 1.38;
+}
+
+// Gefährdete Namen am Ende der Typzeile einer gleichnamigen Karte. items:
+// {name, x, y, risky}; theta(item): Leserichtung. Von oben nach unten
+// (senkrecht zur mittleren Leserichtung) geprüft: Ein Echo wirft selbst keins,
+// sonst fiele die nächste gleiche Karte schräg darunter weg. extra(item):
+// zusätzlich Echo (z. B. einer schon bekannten Karte). Rückgabe: Set der Echos.
+function typeLineEchoes(items, theta, extra = () => false) {
+  const out = new Set();
+  if (!items.some((d) => d.risky)) return out;
+  let sc = 0, ss = 0;
+  for (const d of items) {
+    const t = theta(d);
+    if (t != null) (sc += Math.cos(t)), (ss += Math.sin(t));
+  }
+  const m = Math.atan2(ss, sc), c = Math.cos(m), s = Math.sin(m);
+  const down = (d) => -d.x * s + d.y * c;
+  const done = [];
+  for (const d of [...items].sort((a, b) => down(a) - down(b))) {
+    if (d.risky && (done.some((t) => !out.has(t) && t.name === d.name && inTypeLine(t, theta(t), d.x, d.y)) || extra(d))) out.add(d);
+    done.push(d);
+  }
+  return out;
+}
+
 // Name, der auch im Regeltext, in Typzeilen oder Zuschreibungen vorkommt, ohne
 // Nachweis, dass er hier als Titel steht (Typzeile darunter, Fächer): legt
 // keine Karte an und zählt nicht als gleichzeitig gesehen
@@ -142,6 +190,10 @@ export class SpreadCounter {
   // width/height: Größe des Tracking-Bilds (für die Bildmitte)
   onTrack({ id, refId, H, reset, width = 640, height = 360 }) {
     let entry = null;
+    if (H && !reset && !plausibleStep(H, width, height)) {
+      H = null;
+      reset = true;
+    }
     if (reset || this.seg < 0) {
       this.newSegment();
       entry = { seg: this.seg, W: IDENTITY };
@@ -208,8 +260,20 @@ export class SpreadCounter {
     this.frameCounter++;
     const seg = fr.seg;
 
-    // Weltpositionen berechnen (k: Index der Erkennung)
-    const place = (W) => this.nms(detections.map((d, k) => ({ ...this.toSeg(d, W), k })));
+    // Weltpositionen berechnen (k: Index der Erkennung). Gefährdeter Name am
+    // Ende der Typzeile einer gleichnamigen Karte ("Basic Land — Forest" unter
+    // "Forest", im selben Bild oder schon bekannt): keine eigene Karte, auch
+    // kein Anhaltspunkt für die Ausrichtung. Was in der eigentlichen Lage ein
+    // Echo ist, bleibt es in jeder Gegenhypothese (dort landete es womöglich
+    // auf einem Titel).
+    const known = this.titles(seg);
+    const echoK = new Set();
+    const place = (W) => {
+      const list = this.nms(detections.map((d, k) => ({ ...this.toSeg(d, W), k })));
+      const echo = typeLineEchoes(list, (d) => d.theta, (d) => echoK.has(d.k) || known.some((b) => b.name === d.name && inTypeLine(b, thetaOf(b), d.x, d.y)));
+      for (const d of echo) echoK.add(d.k);
+      return list.filter((d) => !echo.has(d));
+    };
     let dets = place(fr.W);
 
     // Maximal gleichzeitig sichtbar (Untergrenze für die Anzahl)
@@ -417,7 +481,8 @@ export class SpreadCounter {
   // Rückgabe: null (keine Aussage möglich), {corr: null} (Position stimmt) oder
   // {corr: S, global} (S verschiebt Segmentkoordinaten an die richtige Stelle)
   refinePose(dets, seg, since) {
-    const lms = this.instances.filter((i) => i.seg === seg && i.confirmed && i.hits >= 2);
+    // Landmarken: bestätigte Karten, keine Typzeilen-Echos
+    const lms = this.titles(seg).filter((i) => i.hits >= 2);
     if (lms.length < 2) return null;
     const strong = dets.filter((d) => this.isStrong(d) && !unproven(d));
     const o = this.opts;
@@ -507,7 +572,9 @@ export class SpreadCounter {
 
     // Seit der letzten Ausrichtung angelegte Karten lagen mit falscher Position:
     // Phantome bekannter Karten verschmelzen, den Rest anteilig mitverschieben
-    const secure = this.instances.filter((i) => i.seg === seg && i.anchoredHits >= 1);
+    // (nicht in ein Typzeilen-Echo hinein: das ist keine eigene Karte)
+    const echo = this.echoes(seg);
+    const secure = this.instances.filter((i) => i.seg === seg && i.anchoredHits >= 1 && !echo.has(i));
     const span = travel - this.anchorTravel;
     const rot = Math.atan2(S[3], S[0]);
     for (const p of this.instances.filter((i) => i.seg === seg && !(i.anchoredHits >= 1))) {
@@ -564,6 +631,7 @@ export class SpreadCounter {
       coSeen: new Set(),
       together: new Set(), // andersnamige Instanzen im selben Bild gelesen
       anchoredHits: 1, // Treffer in Bildern mit sicherer Position (setzt onDetections)
+      risky: !!d.risky, // Name steht auch in Typzeilen/Regeltext (cards.json: risky)
       bornTravel: this.travel,
       // Leserichtung als Summe von Einheitsvektoren (Kreismittel, s. thetaOf)
       tc: d.theta == null ? 0 : Math.cos(d.theta),
@@ -777,8 +845,11 @@ export class SpreadCounter {
   counts() {
     const world = [];
     const loose = new Map(); // nicht eingefügte Segmente: seg -> Instanzen
+    const titles = new Map(); // seg -> bestätigte Instanzen ohne Typzeilen-Echos
     for (const i of this.instances) {
       if (!i.confirmed || this.misread(i)) continue;
+      if (!titles.has(i.seg)) titles.set(i.seg, new Set(this.titles(i.seg)));
+      if (!titles.get(i.seg).has(i)) continue;
       if (this.segments.get(i.seg)?.merged) world.push(i);
       else {
         if (!loose.has(i.seg)) loose.set(i.seg, []);
@@ -800,6 +871,17 @@ export class SpreadCounter {
       }
     for (const [n, c] of this.maxSimultaneous) if (out.has(n) || c >= 2) out.set(n, Math.max(out.get(n) || 0, c));
     return out;
+  }
+
+  // Bestätigte Instanzen des Segments ohne Typzeilen-Echos (gefährdeter Name
+  // am Ende der Typzeile einer gleichnamigen Karte, z. B. "Basic Land — Forest")
+  titles(seg) {
+    const echo = this.echoes(seg);
+    return this.instances.filter((i) => i.seg === seg && i.confirmed && !echo.has(i));
+  }
+
+  echoes(seg) {
+    return typeLineEchoes(this.instances.filter((i) => i.seg === seg && i.confirmed), thetaOf);
   }
 
   // Zwei verschiedene Karten liegen nicht am selben Platz: Liegt dort eine

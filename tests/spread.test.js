@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { SpreadCounter } from '../src/lib/spread.js';
 import { applyH } from '../src/lib/geometry.js';
-import { VIEW_W, VIEW_H, CARD_W, TITLE_H, grid, counts, expected, simulate, snake, hover, loops, simulateGaps, group, gapPath, glitchH, rng } from './helpers/spread-sim.js';
-import { matInv } from '../src/lib/geometry.js';
+import { VIEW_W, VIEW_H, CARD_W, TITLE_H, grid, counts, expected, simulate, snake, hover, loops, simulateGaps, group, gapPath, glitchH, glitchPersp, rng } from './helpers/spread-sim.js';
+import { matInv, matMul } from '../src/lib/geometry.js';
 
 const GROUP_A = ['Sol Ring', 'Opt', 'Ponder', 'Forest', 'Brainstorm', 'Counterspell'];
 
@@ -360,6 +360,33 @@ describe('SpreadCounter: Härtetests', () => {
     const opts = { ...base, walk: 2, risky: ['Forest', 'Island', 'Flash', 'Lifelink'], layoutProb: 0.6, textNames };
     const p = loops(snake(c, { step: 12 }), 3);
     expect(exact(c, (seed) => simulate(c, p, { ...opts, seed }), seeds(8))).toBe(8);
+  });
+
+  it('Name am Ende der eigenen Typzeile ("Basic Land — Forest") zählt nicht als weitere Karte', () => {
+    // Das Echo hat einen gefälschten Nachweis (der Titel der Karte darunter
+    // sieht wie seine Typzeile aus) und wird auch ohne den Titel im Bild
+    // gelesen; normaler Rahmen und Vollbild-Land. 0/20 → 17/20 bzw. 18/20
+    const names = ['Forest', 'Sol Ring', 'Island', 'Forest', 'Opt', 'Forest', 'Island', 'Ponder', 'Counterspell', 'Island', 'Forest', 'Shock'];
+    const c = grid(names, 4);
+    const opts = { ...base, walk: 2, risky: ['Forest', 'Island'], layoutProb: 0.6, echoNames: ['Forest', 'Island'] };
+    const p = loops(snake(c, { step: 12 }), 3);
+    for (const echoAt of [[0.5, 0.72], [0.68, 1.29]])
+      expect(exact(c, (seed) => simulate(c, p, { ...opts, seed, echoAt }), seeds(20))).toBeGreaterThanOrEqual(16);
+    // Dicht an dicht: Die schräg anliegende gleiche Karte ist kein Echo
+    // (ohne Echos weiter 20/20); mit Echos 0/20 → 15/20 bzw. 17/20
+    const dense = grid(['Forest', 'Forest', 'Island', 'Island', 'Sol Ring', 'Forest', 'Forest', 'Island', 'Opt', 'Ponder', 'Forest', 'Island'], 4, 1.0);
+    const dp = loops(snake(dense, { step: 12, scale: 2.0, rowStep: 50 }), 3);
+    const d0 = { ...base, walk: 3, risky: ['Forest', 'Island'], layoutProb: 0.6 };
+    expect(exact(dense, (seed) => simulate(dense, dp, { ...d0, seed }), seeds(20))).toBe(20);
+    for (const echoAt of [[0.5, 0.72], [0.68, 1.29]])
+      expect(exact(dense, (seed) => simulate(dense, dp, { ...d0, seed, echoNames: ['Forest', 'Island'], echoAt }), seeds(20))).toBeGreaterThanOrEqual(14);
+  });
+
+  it('Tracking verknüpft unzusammenhängende Bilder (Videoschleife, 180°): neues Segment statt Versatz', () => {
+    const flip = matMul(glitchH(Math.PI, 1, 0, 0), glitchPersp(0.0004, -0.0006));
+    const back = [...sweep, ...sweep];
+    for (const H of [flip, glitchH(Math.PI * 0.75, 1.1, 30, 10), glitchPersp(0.0015, 0)])
+      expect(exact(cards12, (seed) => simulate(cards12, back, { ...base, seed, walk: 1, glitches: [{ at: sweep.length, H }] }), seeds(6))).toBe(6);
   });
 
   it('gefährdete Namen ohne Lage-Nachweis allein zählen nicht', () => {
