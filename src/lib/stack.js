@@ -12,7 +12,9 @@
 //  (a) sich das Bild in der Mitte stark verändert hat, nachdem die
 //      Kamerabewegung herausgerechnet wurde (Karte wird weggezogen; bloßes
 //      Wackeln des Handys zählt nicht). Nötig ist ein sehr starker Ausschlag
-//      oder zwei deutliche kurz hintereinander, oder
+//      (mit einem weiteren deutlichen: Wechsel, allein: s. Geraderücken) oder
+//      drei deutliche kurz hintereinander (langsames Wegziehen); zwei
+//      mittlere allein sind Geraderücken oder Wackeln, oder
 //  (b) der Titel für ≥ `absenceMs` und in ≥ `absenceReads` Lesungen
 //      hintereinander nicht mehr gelesen wurde und es dabei Bewegung gab
 //      (Hand verdeckt die Karte; eine einzelne verpasste Lesung reicht nicht).
@@ -105,9 +107,10 @@ export class StackCounter {
     const { changeThreshold, changeWindow } = this.opts;
     // Nur die kompensierte Messung darf einen Wechsel auslösen
     if (residual == null || residual < changeThreshold) return;
-    this.changeHits = this.changeHits.filter((x) => t - x <= changeWindow);
-    this.changeHits.push(t);
-    if (this.changeHits.length >= 2) this.see('double');
+    this.changeHits = this.changeHits.filter((x) => t - x.t <= changeWindow);
+    this.changeHits.push({ t, residual });
+    const strong = this.changeHits.some((x) => x.residual >= 2 * changeThreshold);
+    if (this.changeHits.length >= 3 || (this.changeHits.length >= 2 && strong)) this.see('double');
     else if (residual >= 2 * changeThreshold) this.see('single');
   }
 

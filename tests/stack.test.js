@@ -206,6 +206,14 @@ describe('StackCounter – Härtetests', () => {
     expect(play(ev)).toEqual(['Ponder']);
   });
 
+  it('Geraderücken mit zwei mittleren Ausschlägen (Werte aus einem E2E-Lauf) zählt nicht; langsames Wegziehen zählt', () => {
+    const nudge = [...rep(4, ['Worship']), ['Worship', { res: 23.3 }], ['Worship', { res: 14.7 }], ...rep(5, ['Worship', { rect: at(198, 101) }])];
+    expect(play(nudge)).toEqual(['Worship']);
+    // gleiche Karte darunter, langsam weggezogen: drei mittlere Ausschläge
+    const slow = [...rep(4, ['Worship']), ['Worship', { res: 18 }], ['Worship', { res: 20 }], ['Worship', { res: 17 }], [null, { res: 3 }], ...rep(4, ['Worship'])];
+    expect(play(slow)).toEqual(['Worship', 'Worship']);
+  });
+
   it('gleiche Karte darunter, schnell weggezogen (ein Ausschlag), darunter liegt sie versetzt: zählt', () => {
     const ev = [...rep(4, ['Ponder']), ['Ponder', { res: 35 }], ...rep(4, ['Ponder', { rect: at(300, 120) }])];
     expect(play(ev)).toEqual(['Ponder', 'Ponder']);
