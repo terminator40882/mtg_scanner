@@ -119,6 +119,38 @@ describe('SpreadCounter', () => {
     expect(merged).toBeGreaterThan(0); // vor der Neuausrichtung angelegte Phantome wurden verschmolzen
   });
 
+  // Echtes Video: Nach schnellen Schwenks liegt die Karte der Auslage nicht
+  // mehr maßstabsgetreu (Perspektive, Abstand). Bekannte Karten erscheinen
+  // 1–2 Kartenbreiten versetzt, und der Versatz ändert sich über das Bild.
+  // Eine starre Korrektur passt nicht. Früher wurde jede Karte doppelt gezählt.
+  it('verzerrte Karte: alle bekannten Karten ungleichmäßig versetzt → dieselben Karten', () => {
+    const names = ['Negate', 'Terminate', 'Radiate', 'Opt', 'Ponder', 'Twinferno', 'Sol Ring', 'Counterspell'];
+    const pos = names.map((n, i) => [100 + (i % 4) * 125, 100 + Math.floor(i / 4) * 175]);
+    const det = (name, cx, cy) => ({ name, alias: name, score: 1, conf: 0.96, rect: { cx, cy, w: 60, h: TITLE_H, angle: 0 } });
+    const sc = new SpreadCounter();
+    const I = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    let id = 0;
+    const frame = (f) => {
+      sc.onTrack(id ? { id, refId: id - 1, H: I } : { id, reset: true });
+      sc.onDetections(id, names.map((n, i) => det(n, ...f(pos[i]))), null);
+      id++;
+    };
+    for (let k = 0; k < 6; k++) frame(([x, y]) => [x, y]);
+    for (let k = 0; k < 6; k++) frame(([x, y]) => [x + 70 + 0.25 * x, y + 20 + 0.1 * x]);
+    expect(counts(sc)).toEqual(Object.fromEntries(names.map((n) => [n, 1]).sort()));
+  });
+
+  it('verzerrte Karte, Gegenprobe: gleiche Gruppe daneben zählt doppelt', () => {
+    const G = ['Negate', 'Terminate', 'Radiate', 'Opt', 'Ponder', 'Twinferno'];
+    for (const gap of [400, 600]) {
+      const cards = [...group(G, 0), ...group(G, gap)];
+      for (let seed = 1; seed <= 5; seed++) {
+        const sc = simulate(cards, snake(cards, { step: 10 }), { seed, ocrEvery: 3, latency: 3 });
+        expect(counts(sc), `gap ${gap} seed ${seed}`).toEqual(expected(cards));
+      }
+    }
+  });
+
   // Nahaufnahme: immer nur eine Karte im Bild, keine zweite Karte, an der sich
   // die Kameraposition ausrichten könnte. Ein Tracking-Sprung verschiebt die
   // Position um fast eine Kartenbreite. Früher: Karte doppelt gezählt, ihr

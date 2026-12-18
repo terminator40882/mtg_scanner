@@ -170,6 +170,13 @@ export class SpreadCounter {
       driftAnchorHits: 3, // so oft gelesen muss eine Karte sein, deren Leerstelle zählt
       poseEvidence: 0.15, // so genau (Kartenbreiten) bestätigt eine andere Karte die Kameraposition
       staleMisses: 2, // ab so vielen Leerstellen in Folge zeigt das Overlay die Karte nicht mehr
+      // Verzerrte Karte der Auslage (Perspektive, Abstand): Nachbarn im Bild
+      // liegen ähnlich versetzt zu ihren bekannten Karten (Kartenbreiten)
+      fieldMax: 5, // so weit darf eine bekannte Karte höchstens versetzt liegen
+      fieldNear: 2.5, // Nachbar im Bild so nah
+      fieldTol: 0.3, // Versatz wie beim Nachbarn: Unterschied bis fieldTol + fieldRel·(kleinerer Versatz)
+      fieldRel: 0.5,
+      fieldMutual: 1, // ohne zugeordnete Nachbarn: so viele gleich versetzte eindeutige Karten
       ...opts,
     };
     this.reset();
@@ -336,6 +343,13 @@ export class SpreadCounter {
       }
       assigned = this.assign(dets, seg);
     }
+    // Bekannte Karte weiter versetzt als der Suchradius, Nachbarn im Bild
+    // ähnlich versetzt: dieselbe Karte, nur das Bild sitzt schief. Solche
+    // Erkennungen legen keine Karte an, zählen aber auch nicht als Lesung der
+    // bekannten (ist es doch ein zweites Exemplar, legt es ein späteres
+    // stimmiges Bild an). Bei offenem Tracking-Sprung entscheidet die
+    // Gegenhypothese.
+    const snapped = shockOpen ? new Map() : this.fieldSnap(dets, assigned, seg);
     // Position dieses Bilds gilt als sicher: ausgerichtet oder kaum bewegt seitdem
     const trusted = verified || fix === 'drift' || since < this.opts.freeTravel;
 
@@ -347,7 +361,7 @@ export class SpreadCounter {
     }
     const seen = [...assigned.values()];
     dets.forEach((d, di) => {
-      if (assigned.has(di) || (hold instanceof Set && hold.has(d.k)) || unproven(d)) return;
+      if (assigned.has(di) || snapped.has(di) || (hold instanceof Set && hold.has(d.k)) || unproven(d)) return;
       const inst = this.createInstance(d, seg);
       if (this.shock?.seg === seg && travel >= this.shock.travel) inst.shock = this.shock.id;
       inst.anchoredHits = trusted ? 1 : 0;
@@ -816,6 +830,54 @@ export class SpreadCounter {
       p.y += f * (sy - p.y);
       rotateTheta(p, f * rot);
     }
+  }
+
+  // Erkennungen ohne Zuordnung, deren Name es im Segment genau einmal gibt
+  // (kein Standardland, nicht doppelt im Bild): Liegt die bekannte Karte
+  // ähnlich versetzt wie die bekannten Nachbarn im selben Bild, ist es
+  // dieselbe Karte. Die Karte der Auslage ist auf echten Bildern nicht
+  // maßstabstreu (Perspektive, Abstand); nach Schwenks liegen Bild und
+  // Karte deshalb stellenweise mehr als den Suchradius auseinander, aber
+  // benachbarte Karten ähnlich. Ein zweites Exemplar weit weg von einem
+  // stimmigen Bild bleibt eine neue Karte.
+  fieldSnap(dets, assigned, seg) {
+    const o = this.opts;
+    const out = new Map();
+    const known = this.titles(seg);
+    const used = new Set(assigned.values());
+    const anchors = [...assigned].filter(([di, inst]) => inst.confirmed && this.isStrong(dets[di])).map(([di, inst]) => ({ d: dets[di], v: [inst.x - dets[di].x, inst.y - dets[di].y] }));
+    const cand = [];
+    dets.forEach((d, di) => {
+      if (assigned.has(di) || !this.isStrong(d) || unproven(d) || BASIC_LAND.test(d.name)) return;
+      if (dets.some((e, ei) => ei !== di && e.name === d.name)) return;
+      const same = known.filter((i) => i.name === d.name);
+      if (same.length !== 1 || used.has(same[0])) return;
+      const A = same[0];
+      const v = [A.x - d.x, A.y - d.y];
+      if (Math.hypot(v[0], v[1]) > o.fieldMax * A.unit) return;
+      cand.push({ di, d, A, v });
+    });
+    const agrees = (c, a) => {
+      const u = c.A.unit;
+      if (Math.hypot(a.d.x - c.d.x, a.d.y - c.d.y) > o.fieldNear * u) return false;
+      const lenA = Math.hypot(c.v[0], c.v[1]) / u, lenB = Math.hypot(a.v[0], a.v[1]) / u;
+      return Math.hypot(c.v[0] - a.v[0], c.v[1] - a.v[1]) / u <= o.fieldTol + o.fieldRel * Math.min(lenA, lenB);
+    };
+    // Ganzes Bild versetzt (keine Karte im Suchradius): Mindestens eine
+    // andere eindeutige Karte in der Nähe muss gleich versetzt liegen
+    for (const c of cand) if (cand.filter((e) => e !== c && agrees(c, e)).length >= o.fieldMutual) c.seed = true;
+    for (let progress = true; progress; ) {
+      progress = false;
+      for (const c of cand) {
+        if (out.has(c.di) || used.has(c.A)) continue;
+        if (!c.seed && !anchors.some((a) => agrees(c, a))) continue;
+        out.set(c.di, c.A);
+        used.add(c.A);
+        anchors.push({ d: c.d, v: c.v });
+        progress = true;
+      }
+    }
+    return out;
   }
 
   // Instanz `drop` in `keep` aufgehen lassen
