@@ -22,6 +22,15 @@
 //  - Karten, die in der Zwischenzeit mit falscher Position neu angelegt wurden
 //    ("Phantome"), werden danach mit dem Original verschmolzen
 //
+// Leerstellen: Der OCR-Worker meldet alle Textzeilen des Bilds. Liegt eine
+// bekannte Karte laut Kameraposition mitten im Bild, aber dort ist keine
+// Zeile, liegt sie nicht (mehr) dort ("miss"). Taucht gleichzeitig in der
+// Nähe eine gleichnamige Karte auf, ist das dieselbe Karte:
+//  - bestätigen keine anderen Karten die Kameraposition, ist die Position
+//    gedriftet: per Verschiebung korrigieren (auch mit nur einer Karte im Bild)
+//  - bestätigen andere Karten die Position, wurde die Karte verschoben
+// Karten mit wiederholter Leerstelle zeigt das Overlay nicht mehr an.
+//
 // Zwei verschiedene Karten können nicht am selben Platz liegen: Eine
 // Einfügung, bei der eine Karte auf einer anderen landet, ist falsch. Und
 // ein Segment, das (noch) nicht eingefügt werden kann (z. B. nach einer
@@ -150,6 +159,17 @@ export class SpreadCounter {
       shockMin: 0.4, // Sprung im Tracking: so weit (Kartenbreiten) in einem Bild ...
       shockRatio: 5, // ... und so viel weiter als die Bewegung davor
       shockTravel: 30, // so lange (Weg) bleibt die Gegenhypothese "kein Sprung" offen
+      // Leerstellen (Kartenbreiten): Titel so weit im Bildinneren, kein Zeilen-
+      // Mittelpunkt näher als missRadius -> dort liegt keine Karte
+      missMarginX: 0.35,
+      missMarginY: 0.1,
+      missRadius: 0.35,
+      driftMin: 1.2, // Suchradius Drift-Neuzuordnung nach einem Tracking-Sprung: min(driftMax, max(driftMin, refineBase + globalRate·s))
+      driftMax: 2.5,
+      driftYoungHits: 3, // so jung (Lesungen) darf ein Phantom sein, das in die alte Karte aufgeht
+      driftAnchorHits: 3, // so oft gelesen muss eine Karte sein, deren Leerstelle zählt
+      poseEvidence: 0.15, // so genau (Kartenbreiten) bestätigt eine andere Karte die Kameraposition
+      staleMisses: 2, // ab so vielen Leerstellen in Folge zeigt das Overlay die Karte nicht mehr
       ...opts,
     };
     this.reset();
@@ -168,7 +188,7 @@ export class SpreadCounter {
     this.travel = 0; // gesamte Kamerafahrt (Bildmitte) in Kartenbreiten
     this.anchorTravel = 0; // Stand bei der letzten erfolgreichen Ausrichtung
     this.prevTrack = null; // {seg, c}: Bildmitte und -ecken des letzten Tracking-Bilds
-    this.stats = { corrections: 0, relocalized: 0, merged: 0, unjumped: 0 };
+    this.stats = { corrections: 0, relocalized: 0, merged: 0, unjumped: 0, driftFixes: 0, moved: 0 };
     this.steps = []; // letzte Bewegungen je Bild (Kartenbreiten)
     this.shock = null; // offener Tracking-Sprung: {id, seg, a, b, travel}
     this.shockId = 0;
@@ -254,7 +274,9 @@ export class SpreadCounter {
   // ---------- Erkennungen ----------
 
   // detections: [{name, alias, score, conf, rect:{cx,cy,w,h,angle}}] in Tracking-Koordinaten
-  onDetections(frameId, detections) {
+  // view (optional): {lines: [[cx, cy, h], ...] alle Textzeilen des Bilds,
+  // width, height} in Tracking-Koordinaten, für die Leerstellen
+  onDetections(frameId, detections, view = null) {
     const fr = this.frames.get(frameId);
     if (!fr) return { used: false, reason: 'untracked' };
     this.frameCounter++;
@@ -285,10 +307,13 @@ export class SpreadCounter {
     const travel = fr.travel ?? this.travel;
     // Offener Tracking-Sprung: passt "kein Sprung" besser, wird er zurückgenommen.
     // Unentschieden werden Karten, die es nur mit Sprung neu gäbe, nicht angelegt.
-    const hold = this.checkShock(seg, fr, travel, dets, place);
+    let hold = this.checkShock(seg, fr, travel, dets, place);
     if (hold === true) dets = place(fr.W);
     const since = Math.max(0, travel - this.anchorTravel);
-    const pose = this.refinePose(dets, seg, since);
+    // Offener Tracking-Sprung: keine Korrektur über eine einzelne Karte (das
+    // entscheidet die Gegenhypothese)
+    const shockOpen = this.shock?.seg === seg && travel >= this.shock.travel;
+    const pose = this.refinePose(dets, seg, since, shockOpen);
     if (pose?.corr) {
       if (pose.global) this.stats.relocalized++;
       this.applyCorrection(seg, pose.corr, travel);
@@ -297,10 +322,22 @@ export class SpreadCounter {
     // Schwache Ausrichtung (nur über "nächste" gleiche Karten) bestätigt die
     // Position nur, wenn sie ohnehin kaum unsicher war (reine Drift-Pflege)
     const verified = !!pose && (!pose.weak || since < this.opts.weakTravel);
-    const assigned = this.assign(dets, seg);
     if (verified) this.anchorTravel = Math.max(this.anchorTravel, travel);
+
+    // Leerstellen: bekannte Karten, die laut Position im Bild liegen müssten
+    this.checkMisses(seg, fr.W, view);
+    let assigned = this.assign(dets, seg);
+    // Gleichnamige Karte neben einer Leerstelle: Drift oder verschobene Karte
+    const fix = this.driftFix(dets, assigned, seg, since, travel);
+    if (fix) {
+      if (fix === 'drift') {
+        dets = place(fr.W);
+        hold = null;
+      }
+      assigned = this.assign(dets, seg);
+    }
     // Position dieses Bilds gilt als sicher: ausgerichtet oder kaum bewegt seitdem
-    const trusted = verified || since < this.opts.freeTravel;
+    const trusted = verified || fix === 'drift' || since < this.opts.freeTravel;
 
     for (const [di, inst] of assigned) {
       // Ohne Lage-Nachweis (womöglich Regeltext oder Typzeile derselben Karte):
@@ -327,7 +364,156 @@ export class SpreadCounter {
     this.mergeSplitInstances(seg);
 
     if (!this.segments.get(seg).merged) this.tryRelocalize(seg);
-    return { used: true, corrected: !!pose?.corr, relocalized: !!pose?.global };
+    return { used: true, corrected: !!pose?.corr || fix === 'drift', relocalized: !!pose?.global, drift: fix };
+  }
+
+  // Projektion einer Instanz ins Bild (Tracking-Koordinaten) über W⁻¹
+  project(inst, inv) {
+    const [x, y] = applyH(inv, inst.x, inst.y);
+    return { x, y, unit: inst.unit * localScale(inv, inst.x, inst.y) };
+  }
+
+  // Bekannte Karten, deren Titel laut Kameraposition sicher im Bild liegt, an
+  // deren Stelle aber keine Textzeile erkannt wurde: miss++ (sonst 0).
+  // missNow markiert die Leerstellen dieses Bilds.
+  checkMisses(seg, W, view) {
+    for (const i of this.instances) i.missNow = false;
+    if (!view?.lines?.length || !view.width || !view.height) return;
+    const inv = matInv(W);
+    if (!inv) return;
+    const o = this.opts;
+    // Typzeilen-Echos nicht: An ihrer Stelle steht die Typzeile, nicht ihr Titel
+    for (const i of this.titles(seg)) {
+      const p = this.project(i, inv);
+      const u = p.unit;
+      if (p.x < o.missMarginX * u || p.x > view.width - o.missMarginX * u) continue;
+      if (p.y < o.missMarginY * u || p.y > view.height - o.missMarginY * u) continue;
+      const h = u / CARD_WIDTH_PER_TITLE_HEIGHT;
+      const there = view.lines.some(([cx, cy, lh]) => lh > 0.5 * h && lh < 2 * h && Math.hypot(cx - p.x, cy - p.y) < o.missRadius * u);
+      if (there) i.miss = 0;
+      else {
+        i.miss = (i.miss || 0) + 1;
+        i.missNow = true;
+      }
+    }
+  }
+
+  // Eine Karte, die an ihrer Stelle nachweislich fehlt (Leerstelle), und eine
+  // gleichnamige Erkennung in der Nähe sind dieselbe Karte. Die Erkennung ist
+  // nicht zugeordnet oder gehört zu einem jungen Phantom, das seit dem letzten
+  // Sehen der alten Karte entstanden ist.
+  //  - Keine andere Karte bestätigt die Kameraposition: Drift. Die Position
+  //    wird verschoben, bis die Erkennung auf der alten Karte liegt.
+  //  - Andere Karten bestätigen die Position und die Stelle ist wiederholt
+  //    leer: Die Karte wurde verschoben und zieht um.
+  // Rückgabe: 'drift', 'moved' oder null
+  driftFix(dets, assigned, seg, since, travel) {
+    const o = this.opts;
+    const missing = this.instances.filter((i) => i.seg === seg && i.missNow && i.confirmed);
+    if (!missing.length) return null;
+    // Suchradius: Nach einem Tracking-Sprung kann die Karte weit daneben
+    // liegen, sonst nur so weit, wie die Position seit der letzten Ausrichtung
+    // gedriftet sein kann
+    const shockOpen = this.shock?.seg === seg && travel >= this.shock.travel;
+    const limit = Math.min(o.driftMax, Math.max(o.driftMin, o.refineBase + o.globalRate * since));
+    const driftLimit = shockOpen ? limit : Math.min(o.refineMax, o.refineBase + o.refineRate * since);
+    const strong = dets.filter((d) => this.isStrong(d));
+    const nameCount = strong.reduce((m, d) => m.set(d.name, (m.get(d.name) || 0) + 1), new Map());
+    const known = this.titles(seg);
+    const pairs = [];
+    dets.forEach((d, di) => {
+      if (!this.isStrong(d) || nameCount.get(d.name) !== 1) return;
+      const near = missing.filter((A) => A.name === d.name && Math.hypot(A.x - d.x, A.y - d.y) < limit * A.unit);
+      if (near.length !== 1) return;
+      const A = near[0];
+      // Nur eine gefestigte Karte (eine Leerstelle an einer erst einmal
+      // gelesenen Stelle beweist wenig)
+      if (A.hits < o.driftAnchorHits) return;
+      const B = assigned.get(di) || null;
+      if (B === A) return;
+      if (B && (B.hits > o.driftYoungHits || B.bornFrame <= A.lastFrame || B.coSeen.has(A.id) || A.coSeen.has(B.id))) return;
+      // Eine andere gleichnamige Karte liegt näher an der Erkennung (Reihen
+      // gleicher Länder, Playsets): Die Erkennung gehört eher zu ihr
+      const dA = Math.hypot(A.x - d.x, A.y - d.y);
+      if (known.some((C) => C !== A && C !== B && C.name === d.name && Math.hypot(C.x - d.x, C.y - d.y) < dA)) return;
+      pairs.push({ di, d, A, B });
+    });
+    if (!pairs.length) return null;
+    // Bestätigen andere (schon länger bekannte) Karten die Kameraposition?
+    const involved = new Set(pairs.flatMap((p) => [p.A, p.B]));
+    const lastSeen = Math.max(...pairs.map((p) => p.A.lastFrame));
+    const poseOk = [...assigned].some(([di, inst]) => {
+      if (involved.has(inst) || inst.hits < 2 || inst.bornFrame > lastSeen) return false;
+      return Math.hypot(inst.x - dets[di].x, inst.y - dets[di].y) < o.poseEvidence * inst.unit;
+    });
+    if (!poseOk && shockOpen) {
+      // Offener Tracking-Sprung: Liegt jede Erkennung ohne den Sprung auf ihrer
+      // vermissten Karte, war der Sprung falsch (die Leerstelle ist der Beleg,
+      // auch mit nur einer Karte im Bild). Sonst entscheidet die Gegenhypothese.
+      const sh = this.shock;
+      const U = matMul(sh.a, matInv(sh.b));
+      const fits = pairs.every((p) => {
+        const [x, y] = applyH(U, p.d.x, p.d.y);
+        return Math.hypot(x - p.A.x, y - p.A.y) < 0.3 * p.A.unit;
+      });
+      if (!fits) return null;
+      this.stats.driftFixes++;
+      this.undoShock(seg, U, sh);
+      this.anchorTravel = Math.max(this.anchorTravel, travel);
+      for (const p of pairs) this.adopt(p.A, p.B);
+      return 'drift';
+    }
+    if (!poseOk) {
+      // Drift: nicht weiter, als die Position seit der letzten Ausrichtung
+      // gedriftet sein kann, und alle Paare zeigen dieselbe Verschiebung
+      if (pairs.some((p) => Math.hypot(p.A.x - p.d.x, p.A.y - p.d.y) >= driftLimit * p.A.unit)) return null;
+      const t = pairs.map((p) => [p.A.x - p.d.x, p.A.y - p.d.y]);
+      const mx = t.reduce((s, v) => s + v[0], 0) / t.length, my = t.reduce((s, v) => s + v[1], 0) / t.length;
+      if (t.some(([x, y]) => Math.hypot(x - mx, y - my) > 0.3 * pairs[0].A.unit)) return null;
+      const S = [1, 0, mx, 0, 1, my, 0, 0, 1];
+      // keine andere Erkennung darf dabei auf einer anderen Karte landen
+      const others = strong.filter((d) => !pairs.some((p) => p.d === d));
+      const fixed = known.filter((i) => !involved.has(i));
+      if (others.length && this.conflicts(S, others, fixed)) return null;
+      // ... und jede andere bekannte Karte im Bild muss die Verschiebung
+      // mittragen (sonst ist es keine reine Drift, z. B. ein Zoom-Fehler)
+      const agree = others.every((e) => {
+        const cands = fixed.filter((i) => i.name === e.name && Math.hypot(i.x - e.x, i.y - e.y) < limit * i.unit);
+        if (!cands.length) return true;
+        const [x, y] = applyH(S, e.x, e.y);
+        return cands.some((i) => Math.hypot(i.x - x, i.y - y) < 0.3 * i.unit);
+      });
+      if (!agree) return null;
+      this.stats.driftFixes++;
+      this.applyCorrection(seg, S, travel);
+      this.anchorTravel = Math.max(this.anchorTravel, travel);
+      for (const p of pairs) this.adopt(p.A, p.B);
+      return 'drift';
+    }
+    // Position stimmt: Karte verschoben (nur bei wiederholter Leerstelle und
+    // nur bei einem Namen, den es einmal gibt: Von zwei gleichen Karten ist
+    // eher eine falsch verortet als eine verschoben)
+    let moved = false;
+    for (const p of pairs) {
+      if (p.A.miss < o.staleMisses) continue;
+      if (known.some((C) => C !== p.A && C !== p.B && C.name === p.A.name)) continue;
+      p.A.x = p.d.x;
+      p.A.y = p.d.y;
+      this.adopt(p.A, p.B);
+      this.stats.moved++;
+      moved = true;
+    }
+    return moved ? 'moved' : null;
+  }
+
+  // Phantom B (falls noch vorhanden) in die alte Karte A aufnehmen
+  adopt(A, B) {
+    A.miss = 0;
+    A.missNow = false;
+    if (!B || !this.instances.includes(B)) return;
+    this.absorb(A, B);
+    this.instances = this.instances.filter((i) => i !== B);
+    this.stats.merged++;
   }
 
   // Gegenhypothese zu einem Tracking-Sprung prüfen. Rückgabe: true (Sprung
@@ -480,7 +666,7 @@ export class SpreadCounter {
   // Kameraposition dieses Bilds über bekannte Karten prüfen.
   // Rückgabe: null (keine Aussage möglich), {corr: null} (Position stimmt) oder
   // {corr: S, global} (S verschiebt Segmentkoordinaten an die richtige Stelle)
-  refinePose(dets, seg, since) {
+  refinePose(dets, seg, since, shockOpen = false) {
     // Landmarken: bestätigte Karten, keine Typzeilen-Echos
     const lms = this.titles(seg).filter((i) => i.hits >= 2);
     if (lms.length < 2) return null;
@@ -544,6 +730,13 @@ export class SpreadCounter {
       return { corr: local.err > 0.08 ? local.S : null, weak: local.weak };
     }
 
+    // Nur eine bekannte Karte im Bild (Nahaufnahme): kleine Verschiebung.
+    // Eindeutig muss sie sein (Name einmal im Bild und einmal bekannt, kein
+    // Standardland), und die Abweichung höchstens matchRadius: Größere
+    // Sprünge mit nur einer Karte brauchen einen Beleg (Leerstelle, s. driftFix).
+    const one = shockOpen ? null : this.singleLandmark(strong, lms, R);
+    if (one) return one;
+
     // Große Neuausrichtung: bekannte Karten liegen deutlich woanders.
     // Nur eindeutige Karten: Name genau einmal im Bild und genau einmal sicher verortet
     const G = o.refineBase + o.globalRate * since;
@@ -556,6 +749,33 @@ export class SpreadCounter {
     const g = fit(G, secure, unique);
     if (g && g.inliers >= o.globalMin && g.names >= o.globalMin && !this.conflicts(g.S, strong, secure)) return { corr: g.S, global: true };
     return null;
+  }
+
+  singleLandmark(strong, lms, R) {
+    const o = this.opts;
+    let pair = null;
+    // Wirklich nur eine bekannte Karte im Bild: Passen mehrere Erkennungen zu
+    // Landmarken, aber kein gemeinsamer Fit (z. B. nach einem Zoom-Fehler),
+    // hilft eine Verschiebung über eine von ihnen nicht
+    const withLm = strong.filter((d) => lms.some((i) => i.name === d.name && Math.hypot(i.x - d.x, i.y - d.y) < 2 * R * i.unit));
+    if (withLm.length !== 1) return null;
+    for (const d of withLm) {
+      // Reihen gleicher Länder oder Playsets: eine Karte weiter sieht genauso aus
+      if (BASIC_LAND.test(d.name) || lms.filter((i) => i.name === d.name).length !== 1) continue;
+      if (strong.some((e) => e !== d && e.name === d.name)) continue;
+      const near = lms.filter((i) => i.name === d.name && Math.hypot(i.x - d.x, i.y - d.y) < 2 * R * i.unit);
+      if (near.length !== 1) continue;
+      const L = near[0];
+      const dist = Math.hypot(L.x - d.x, L.y - d.y);
+      if (dist >= o.matchRadius * L.unit) continue;
+      if (pair) return null; // zwei Paare, aber kein gemeinsamer Fit: keine Aussage
+      pair = { d, L, err: dist / L.unit };
+    }
+    if (!pair) return null;
+    if (pair.err <= 0.08) return { corr: null };
+    const S = [1, 0, pair.L.x - pair.d.x, 0, 1, pair.L.y - pair.d.y, 0, 0, 1];
+    if (this.conflicts(S, strong.filter((d) => d !== pair.d), lms)) return null;
+    return { corr: S };
   }
 
   // Korrektur S (Segmentkoordinaten) übernehmen
@@ -604,6 +824,7 @@ export class SpreadCounter {
     keep.anchoredHits = (keep.anchoredHits || 0) + (drop.anchoredHits || 0);
     keep.confirmed = keep.confirmed || drop.confirmed;
     keep.bestScore = Math.max(keep.bestScore, drop.bestScore);
+    keep.lastFrame = Math.max(keep.lastFrame, drop.lastFrame);
     for (const x of drop.aliases) keep.aliases.add(x);
     for (const x of drop.coSeen) keep.coSeen.add(x);
     for (const x of drop.together) keep.together.add(x);
@@ -627,6 +848,9 @@ export class SpreadCounter {
       hits: 1,
       confirmed: !known && d.score >= this.opts.instantConfirmScore && d.conf >= this.opts.instantConfirmConf && this.opts.confirmHits <= 2,
       lastFrame: this.frameCounter,
+      bornFrame: this.frameCounter,
+      miss: 0,
+      missNow: false,
       bestScore: d.score,
       coSeen: new Set(),
       together: new Set(), // andersnamige Instanzen im selben Bild gelesen
@@ -672,6 +896,8 @@ export class SpreadCounter {
     inst.hits++;
     if (d.alias) inst.aliases.add(d.alias);
     inst.lastFrame = this.frameCounter;
+    inst.miss = 0;
+    inst.missNow = false;
     inst.bestScore = Math.max(inst.bestScore, d.score);
     if (inst.hits >= this.opts.confirmHits) inst.confirmed = true;
   }
@@ -914,7 +1140,8 @@ export class SpreadCounter {
         const [x, y] = applyH(inv, i.x, i.y);
         const s = localScale(inv, i.x, i.y);
         const provisional = !this.segments.get(i.seg)?.merged && worldNames.has(i.name);
-        return { id: i.id, name: i.name, x, y, unit: i.unit * s, confirmed: i.confirmed, provisional };
+        const stale = (i.miss || 0) >= this.opts.staleMisses;
+        return { id: i.id, name: i.name, x, y, unit: i.unit * s, confirmed: i.confirmed, provisional, stale };
       });
   }
 
@@ -928,7 +1155,7 @@ export class SpreadCounter {
       return i && i.hits >= minHits && this.frameCounter - i.lastFrame < 2;
     };
     return this.visibleInstances(frameId)
-      .filter((v) => v.confirmed && !v.provisional && recent(v))
+      .filter((v) => v.confirmed && !v.provisional && recent(v) && !this.instances.find((i) => i.id === v.id).miss) // nach einer Leerstelle wieder lesen
       .map((v) => ({ cx: v.x, cy: v.y, r: v.unit * 0.25 }));
   }
 

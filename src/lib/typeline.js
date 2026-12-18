@@ -66,6 +66,13 @@ export class TypeLineFilter {
     return this.find(word, this.sub, this.subList);
   }
 
+  // Name aus lauter Untertypen ("Island", "Urza's Mine", "Desert"): kann das
+  // hintere Stück einer geteilten Typzeile sein ("Basic Land — Island")
+  isSubtypeName(name) {
+    const w = normalize(name || '').split(' ').filter((x) => x.length >= 2);
+    return w.length > 0 && w.every((x) => this.sub.has(x));
+  }
+
   // Liefert null (keine Typzeile) oder {token: boolean}
   classify(text) {
     if (!text) return null;
@@ -106,8 +113,17 @@ export class TypeLineFilter {
 // Einige echte Karten heißen wie Typzeilen ("Snow Devil", "Power Artifact",
 // "Urza, Planeswalker"). Liegt die Lesung sehr nah an so einem Namen, gilt sie
 // als dieser Kartenname.
+//
+// Ein Titel beginnt nie mit einem Gedankenstrich: "— Island" ist das hintere
+// Stück einer am Strich geteilten Typzeile ("Basic Land — Island"), auch wenn
+// der Rest genau ein Kartenname ist.
 export function typeLineRead(filter, matcher, text) {
-  if (!filter || matcher.isExact(text)) return null;
+  if (!filter) return null;
+  if (LEADING_DASH.test(text)) {
+    const tl = filter.classify(text);
+    if (tl) return tl;
+  }
+  if (matcher.isExact(text)) return null;
   const tl = filter.classify(text);
   if (!tl) return null;
   const m = matcher.match(text);

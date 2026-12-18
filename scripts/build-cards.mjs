@@ -5,7 +5,10 @@
 //  - aliasse: Namen, die physisch als Titel auf einer Kartenseite gedruckt sind
 //  - typeWords.sub: Untertypen (Wörter hinter dem Gedankenstrich der Typzeilen),
 //    damit die App Typzeilen nicht für Kartennamen hält (src/lib/typeline.js).
-//    Kartentypen/Supertypen sind dort fest hinterlegt.
+//    Kartentypen/Supertypen sind dort fest hinterlegt. Wörter, die nur auf
+//    einer Karte vorkommen, fallen weg (Fantasie-Typen der Un-Karten), außer
+//    Land-Untertypen echter Karten ("Land — Urza's Mine"): Deren Typzeile
+//    endet auf einen Kartennamen und darf nicht als zweite Karte zählen.
 //  - risky: gedruckte Titel, die auch anderswo auf Karten stehen (Schlüsselwort,
 //    Typ-Wort, Flavor-Zuschreibung, oder höchstens zwei Wörter, die im Regel-,
 //    Flavor- oder Typtext mehrerer anderer Karten vorkommen). Solche Lesungen
@@ -123,6 +126,7 @@ async function main() {
   const keywords = new Set();
   const typeAll = new Set();
   const attributions = new Set();
+  const landSub = new Set();
   const bump = (m, w) => m.set(w, (m.get(w) || 0) + 1);
   let lines = 0;
   for await (let line of rl) {
@@ -136,6 +140,9 @@ async function main() {
     tw.sub.forEach((w) => bump(subCount, w));
     collectText(card, texts, keywords, attributions);
     for (const w of [...tw.pre, ...tw.sub]) typeAll.add(w);
+    if (!EXCLUDED_SET_TYPES.has(card.set_type) && /\bLand\b/.test(card.type_line || '')) {
+      for (const f of (card.type_line || '').split(' // ')) if (/\bLand\b/.test(f.split(/\s+—\s+/)[0])) typeWordsForCard({ type_line: f }).sub.forEach((w) => landSub.add(w));
+    }
     const entry = entryForCard(card);
     if (!entry) continue;
     if (EXTRA_LAYOUTS.has(card.layout)) {
@@ -151,7 +158,7 @@ async function main() {
   const risky = riskyAliases(cards, texts, keywords, typeAll, attributions);
   mkdirSync(dirname(OUT), { recursive: true });
   // Einzelfälle (Un-Karten mit Fantasie-Typen) weglassen
-  const frequent = (m) => [...m].filter(([, c]) => c >= 2).map(([w]) => w).sort();
+  const frequent = (m) => [...m].filter(([w, c]) => c >= 2 || landSub.has(w)).map(([w]) => w).sort();
   const typeWords = { sub: frequent(subCount) };
   writeFileSync(OUT, JSON.stringify({ updated: new Date().toISOString(), cards, typeWords, risky, extra }));
   console.log(

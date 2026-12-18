@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { TypeLineFilter, typeLineRead, typeWordsForCard } from '../src/lib/typeline.js';
 import { CardMatcher } from '../src/lib/matcher.js';
-import { typeLineBelow } from '../src/lib/titles.js';
+import { typeLineBelow, sameLineBefore, sameLineBoxesBefore, predecessorKind, typeLineFragments } from '../src/lib/titles.js';
 
 const SUB = ['goblin', 'warrior', 'human', 'wizard', 'elf', 'druid', 'bird', 'golem', 'forest', 'aura', 'equipment', 'god', 'yeti', 'wolf', 'sliver', 'devil'];
 const f = new TypeLineFilter({ sub: SUB });
@@ -37,6 +37,111 @@ describe('TypeLineFilter', () => {
     expect(typeLineRead(g, m, 'Snow Devil')).toBe(null); // exakt
     expect(typeLineRead(g, m, 'Power Artifcat')).toBe(null); // nah dran
     expect(typeLineRead(g, m, 'Snow Creature — Devil')).not.toBe(null);
+  });
+});
+
+describe('am Gedankenstrich geteilte Typzeile ("Basic Land" | "— Island")', () => {
+  const m = new CardMatcher([['Island'], ['Forest'], ["Urza's Mine"], ['Lightning Bolt']]);
+  const g = new TypeLineFilter({ sub: [...SUB, 'island', 'urzas', 'mine'] });
+  it('ein Stück mit führendem Strich ist nie ein Titel, auch wenn der Rest ein Kartenname ist', () => {
+    for (const t of ['— Island', '-Island', '– Forest', "— Urza's Mine", '一 Island']) expect(typeLineRead(g, m, t), t).not.toBe(null);
+  });
+  it('der Titel selbst bleibt ein Kartenname', () => {
+    for (const t of ['Island', 'Forest', "Urza's Mine"]) expect(typeLineRead(g, m, t), t).toBe(null);
+  });
+  it('Namen aus lauter Untertypen können Typzeilen-Enden sein', () => {
+    expect(g.isSubtypeName('Island')).toBe(true);
+    expect(g.isSubtypeName("Urza's Mine")).toBe(true);
+    expect(g.isSubtypeName('Lightning Bolt')).toBe(false);
+    expect(g.isSubtypeName('Goblin Guide')).toBe(false);
+  });
+  it('das vordere Stück ist eine Typzeile', () => {
+    for (const t of ['Basic Land —', 'Basic Land -', 'Basic Land', 'Land —', 'Basic Snow Land —']) expect(g.classify(t), t).not.toBe(null);
+  });
+});
+
+// Island-Karte in Bildkoordinaten: Titelhöhe h = 10, Karte 110 breit, Titel
+// links oben; die Typzeile ca. 8 Titelhöhen tiefer, von der Detektion am
+// Strich geteilt
+function islandCard(x0, y0, { flip = false } = {}) {
+  const box = (cx, cy, w) => {
+    if (!flip) return { cx: x0 + cx, cy: y0 + cy, w, h: 10, angle: 0 };
+    // Karte auf dem Kopf: um die Kartenmitte (55, 75) gedreht
+    return { cx: x0 + 110 - cx, cy: y0 + 150 - cy, w, h: 10, angle: Math.PI };
+  };
+  return {
+    title: box(8 + 15, 8, 30), // "Island"
+    typeLeft: box(8 + 25, 88, 50), // "Basic Land"
+    typeRight: box(8 + 50 + 12 + 15, 88, 30), // "— Island" bzw. "Island"
+  };
+}
+
+describe('sameLineBefore', () => {
+  it('findet "Basic Land" vor dem "Island" der Typzeile', () => {
+    const c = islandCard(0, 0);
+    const boxes = [c.title, c.typeLeft, c.typeRight];
+    expect(sameLineBefore(boxes, c.typeRight)).toBe(1);
+    expect(sameLineBefore(boxes, c.title)).toBe(-1);
+  });
+  it('Karte auf dem Kopf: in Leserichtung (Winkel + π)', () => {
+    const c = islandCard(0, 0, { flip: true });
+    const boxes = [c.title, c.typeLeft, c.typeRight];
+    expect(sameLineBefore(boxes, c.typeRight)).toBe(1);
+    expect(sameLineBefore(boxes, c.typeLeft)).toBe(-1);
+  });
+  it('Zeilen anderer Höhe, darüber oder weit weg zählen nicht', () => {
+    const r = { cx: 100, cy: 100, w: 30, h: 10, angle: 0 };
+    expect(sameLineBefore([r, { cx: 60, cy: 100, w: 30, h: 25, angle: 0 }], r)).toBe(-1);
+    expect(sameLineBefore([r, { cx: 60, cy: 112, w: 30, h: 10, angle: 0 }], r)).toBe(-1);
+    expect(sameLineBefore([r, { cx: -60, cy: 100, w: 30, h: 10, angle: 0 }], r)).toBe(-1); // weiter als eine Kartenbreite
+    expect(sameLineBefore([r, { cx: 140, cy: 100, w: 30, h: 10, angle: 0 }], r)).toBe(-1); // dahinter
+  });
+  it('Full-Art-Land: "Basic Land" und "Island" durch ein Manasymbol weit getrennt', () => {
+    const island = { cx: 95, cy: 140, w: 30, h: 10, angle: 0 };
+    const drop = { cx: 60, cy: 140, w: 12, h: 12, angle: 0 }; // Symbol als Müll-Box
+    const basic = { cx: 22, cy: 140, w: 40, h: 10, angle: 0 };
+    expect(sameLineBoxesBefore([basic, drop, island], island)).toEqual([1, 0]);
+    expect(predecessorKind(['other', 'type'])).toBe('type');
+  });
+  it('predecessorKind: ein Kartenname davor beendet die Suche', () => {
+    expect(predecessorKind(['name', 'type'])).toBe('name');
+    expect(predecessorKind(['other'])).toBe('other');
+    expect(predecessorKind([])).toBe(null);
+  });
+});
+
+describe('typeLineFragments', () => {
+  const det = (name, rect, pred = null) => ({ name, rect, pred });
+  it('"Island" hinter einer Typzeile wird verworfen, der Titel bleibt', () => {
+    const c = islandCard(0, 0);
+    const drop = typeLineFragments([det('Island', c.title), det('Island', c.typeRight, 'type')]);
+    expect([...drop]).toEqual([1]);
+  });
+  it('ohne lesbares Stück davor: gleicher Titel darüber, Stück weit eingerückt', () => {
+    for (const flip of [false, true]) {
+      const c = islandCard(0, 0, { flip });
+      expect([...typeLineFragments([det('Island', c.title), det('Island', c.typeRight, 'other')])], `flip=${flip}`).toEqual([1]);
+      expect([...typeLineFragments([det('Island', c.title), det('Island', c.typeRight)])], `flip=${flip}`).toEqual([1]);
+    }
+  });
+  it('aufgefächerte Islands (bündige Titel, 8 Titelhöhen Abstand) bleiben', () => {
+    const a = { cx: 23, cy: 8, w: 30, h: 10, angle: 0 };
+    const b = { ...a, cy: 88 };
+    const c = { ...a, cy: 168 };
+    expect(typeLineFragments([det('Island', a), det('Island', b), det('Island', c)]).size).toBe(0);
+  });
+  it('zwei Islands nebeneinander in einer Reihe bleiben', () => {
+    const a = islandCard(0, 0), b = islandCard(125, 0);
+    const dets = [det('Island', a.title), det('Island', b.title, 'name')];
+    expect(typeLineFragments(dets).size).toBe(0);
+  });
+  it('Titel einer Nachbarkarte davor verhindert das Verwerfen', () => {
+    const c = islandCard(0, 0);
+    expect(typeLineFragments([det('Island', c.title), det('Island', c.typeRight, 'name')]).size).toBe(0);
+  });
+  it('Island unter einer anderen Karte (nächste Reihe) bleibt', () => {
+    const a = islandCard(0, 0), b = islandCard(0, 170);
+    expect(typeLineFragments([det('Island', a.title), det('Island', b.title)]).size).toBe(0);
   });
 });
 
@@ -102,6 +207,18 @@ describe.skipIf(!existsSync(CARDS))('mit echten Kartendaten', () => {
     }
     expect(bad).toEqual([]);
   }, 120000);
+
+  it('hinteres Stück der Typzeile von Ländern, die wie ihr Untertyp heißen, ist kein Name', () => {
+    const bad = [];
+    // ("Wastes" hat keinen Untertyp und taucht deshalb nie so auf)
+    for (const n of ['Island', 'Plains', 'Swamp', 'Mountain', 'Forest', 'Desert', "Urza's Mine", "Urza's Tower", "Urza's Power Plant"])
+      for (const t of [`— ${n}`, `- ${n}`, `-${n}`]) if (!typeLineRead(filter, matcher, t)) bad.push(t);
+    expect(bad).toEqual([]);
+  });
+
+  it('Länder, die wie ihr Untertyp heißen, lösen die Prüfung der Typzeile aus', () => {
+    for (const n of ['Island', 'Snow-Covered Island', 'Desert', "Urza's Mine", "Urza's Tower", "Urza's Power-Plant"]) expect(filter.isSubtypeName(n), n).toBe(n !== 'Snow-Covered Island');
+  });
 
   it('jeder Kartenname bleibt als Name erkennbar', () => {
     const bad = [];

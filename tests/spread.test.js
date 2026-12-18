@@ -1,8 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { SpreadCounter } from '../src/lib/spread.js';
-import { applyH } from '../src/lib/geometry.js';
-import { VIEW_W, VIEW_H, CARD_W, TITLE_H, grid, counts, expected, simulate, snake, hover, loops, simulateGaps, group, gapPath, glitchH, glitchPersp, rng } from './helpers/spread-sim.js';
-import { matInv, matMul } from '../src/lib/geometry.js';
+import { applyH, matInv, matMul } from '../src/lib/geometry.js';
+import { VIEW_W, VIEW_H, CARD_W, TITLE_H, pose, grid, counts, expected, simulate, snake, hover, loops, simulateGaps, group, gapPath, glitchH, glitchPersp, rng } from './helpers/spread-sim.js';
 
 const GROUP_A = ['Sol Ring', 'Opt', 'Ponder', 'Forest', 'Brainstorm', 'Counterspell'];
 
@@ -118,6 +117,79 @@ describe('SpreadCounter', () => {
     expect(ok / 20).toBeGreaterThanOrEqual(0.8);
     expect(relocalized).toBeGreaterThan(0);
     expect(merged).toBeGreaterThan(0); // vor der Neuausrichtung angelegte Phantome wurden verschmolzen
+  });
+
+  // Nahaufnahme: immer nur eine Karte im Bild, keine zweite Karte, an der sich
+  // die Kameraposition ausrichten könnte. Ein Tracking-Sprung verschiebt die
+  // Position um fast eine Kartenbreite. Früher: Karte doppelt gezählt, ihr
+  // altes Label schwebte an einer leeren Stelle.
+  it('Nahaufnahme mit Drift: alte Karte an leerer Stelle + gleichnamige daneben → dieselbe Karte', () => {
+    const cards = ['Lightning Bolt', 'Counterspell', 'Sol Ring', 'Ponder', 'Brainstorm'].map((name, i) => ({ name, x: i * 250, y: 0 }));
+    const row = [];
+    for (let x = -40; x <= 1040; x += 10) row.push(pose(x, -60, 0.02, 2.5));
+    const path = loops(row, 4);
+    for (const [jump, walk] of [[[200, 0], 0], [[300, 0], 0], [[200, 30], 6]]) {
+      for (let seed = 1; seed <= 8; seed++) {
+        const sc = simulate(cards, path, { seed, ocrEvery: 4, latency: 4, jumpAt: 150, jump, walk });
+        expect(counts(sc), `seed ${seed} jump ${jump}`).toEqual(expected(cards));
+        expect(sc.stats.driftFixes).toBeGreaterThan(0);
+        // Kein Geister-Label: Was das Overlay im letzten Bild zeigt, liegt auf einem Titel
+        const last = path.length - 1;
+        const P = path[last];
+        const scale = Math.hypot(P[0], P[3]);
+        const vis = sc.visibleInstances(last).filter((v) => !v.stale && v.x > 0 && v.x < VIEW_W && v.y > 0 && v.y < VIEW_H);
+        for (const v of vis) {
+          const c = cards.find((q) => q.name === v.name);
+          const [fx, fy] = applyH(P, c.x, c.y - CARD_W * 0.6);
+          expect(Math.hypot(fx - v.x, fy - v.y) / (CARD_W * scale), `${v.name} seed ${seed}`).toBeLessThan(0.3);
+        }
+      }
+      // Gegenprobe: Ohne Textzeilen (keine Leerstellen) bleibt nach Sprung und
+      // Drift manches doppelt. Den reinen Sprung löst schon die Gegenhypothese.
+      if (walk) {
+        const old = Array.from({ length: 8 }, (_, i) => simulate(cards, path, { seed: i + 1, ocrEvery: 4, latency: 4, jumpAt: 150, jump, walk, lines: false }));
+        expect(old.filter((sc) => JSON.stringify(counts(sc)) === JSON.stringify(expected(cards))).length).toBeLessThan(8);
+      }
+    }
+  });
+
+  it('Overlay: Karte, an deren Stelle wiederholt nichts liegt, wird nicht angezeigt', () => {
+    const cards = grid(['Opt', 'Ponder', 'Sol Ring', 'Brainstorm'], 2);
+    const path = hover(cards, 40);
+    // Sol Ring wird ab Bild 20 weggenommen (keine Erkennung, keine Textzeile)
+    const sc = simulate(cards, path, { seed: 3, hidden: (id, i) => id >= 20 && i === 2 });
+    const vis = sc.visibleInstances(path.length - 1);
+    expect(vis.find((v) => v.name === 'Sol Ring')?.stale).toBe(true);
+    expect(vis.filter((v) => v.name !== 'Sol Ring').every((v) => !v.stale)).toBe(true);
+    expect(counts(sc)).toEqual(expected(cards)); // gezählt bleibt gezählt
+    expect(sc.skipRegions(path.length - 1, 1).length).toBe(3);
+  });
+
+  it('Karte während des Scans verschoben: zählt einmal, Markierung zieht mit', () => {
+    const cards = grid(['Opt', 'Ponder', 'Sol Ring', 'Brainstorm'], 2);
+    const to = { x: cards[2].x + 90, y: cards[2].y + 20 };
+    let moved = 0;
+    for (let seed = 1; seed <= 8; seed++) {
+      const path = hover(cards, 60);
+      const sc = simulate(cards, path, { seed, moveAt: 25, move: { index: 2, to } });
+      expect(counts(sc), `seed ${seed}`).toEqual(expected(cards));
+      expect(sc.instances.filter((i) => i.name === 'Sol Ring').length).toBe(1);
+      const P = path[path.length - 1];
+      const ring = sc.visibleInstances(path.length - 1).find((v) => v.name === 'Sol Ring');
+      const [fx, fy] = applyH(P, to.x, to.y - CARD_W * 0.6);
+      expect(Math.hypot(ring.x - fx, ring.y - fy) / (CARD_W * Math.hypot(P[0], P[3]))).toBeLessThan(0.3);
+      expect(ring.stale).toBe(false);
+      moved += sc.stats.moved;
+    }
+    expect(moved).toBeGreaterThan(0);
+  });
+
+  it('Hand verdeckt eine von zwei gleichen Karten: beide bleiben gezählt', () => {
+    const cards = grid(['Sol Ring', 'Sol Ring', 'Opt', 'Ponder'], 2);
+    for (let seed = 1; seed <= 8; seed++) {
+      const sc = simulate(cards, hover(cards, 60), { seed, hidden: (id, i) => id >= 15 && id < 40 && i === 0 });
+      expect(counts(sc), `seed ${seed}`).toEqual(expected(cards));
+    }
   });
 
   it('gleich aussehende Reihen (Playsets in Spalten, Länder) werden nicht aufeinandergelegt', () => {

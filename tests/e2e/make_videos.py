@@ -17,8 +17,16 @@
                     Playset; Kamera zoomt und ist gekippt (Perspektive)
   stack-hard.y4m:   Stapel mit gefährdeten Namen; Karte wird geradegerückt,
                     eine Karte beim Wegziehen kurz angehalten, zweimal Forest
+  lands.y4m:  Standardländer und Länder, die wie ihr Untertyp heißen (Island ×3,
+              eine davon Full-Art, eine auf dem Kopf; Snow-Covered Island, Plains,
+              Urza's Mine, Desert, Dryad Arbor): Die Typzeile ("Basic Land —
+              Island") darf nicht als weitere Karte zählen
+  spread-close.y4m: Nahaufnahme auf schwach strukturiertem Filz, Karten weit
+              auseinander, immer nur eine Karte im Bild (Drift ohne zweite
+              Karte zum Ausrichten)
 
-Tokens ("token:Goblin") werden nicht gezählt. Birds of Paradise ("Creature —
+"Name|set|nr" wählt einen Druck direkt, "Name@suche" den ersten Treffer der Scryfall-Suche
+("Island@is:fullart"). Tokens ("token:Goblin") werden nicht gezählt. Birds of Paradise ("Creature —
 Bird") und Forest ("Basic Land — Forest") prüfen, dass die Typzeile nicht als
 Kartenname gelesen wird (früher: "Creature Bond").
 
@@ -61,10 +69,21 @@ STACK = ["Counterspell", "Lightning Bolt", "Lightning Bolt", "token:Goblin", "Po
 # Zwei Gruppen (je 3x2), Sol Ring, Lightning Bolt und Forest liegen in beiden
 GAP_A = ["Sol Ring", "Ponder", "Counterspell", "Forest", "Brainstorm", "Lightning Bolt"]
 GAP_B = ["Dark Ritual", "Lightning Bolt", "Serra Angel", "Sol Ring", "Thoughtseize", "Forest"]
+LANDS = [
+    "Island", "Plains", "Island@is:fullart unique:prints set:znr",
+    "Snow-Covered Island", "Urza's Mine", "Island",
+    "Desert", "Dryad Arbor", "Lightning Bolt",
+]
+LANDS_UPSIDE_DOWN = {5}
+CLOSE = ["Lightning Bolt", "Counterspell", "Sol Ring", "Ponder", "Brainstorm"]
 
 
 def is_token(name):
     return name.startswith("token:")
+
+
+def base_name(name):
+    return name.split("@")[0]
 
 
 def expected(names):
@@ -77,7 +96,7 @@ def expected(names):
 
 
 def card_name(name):
-    return name.split("|")[0]
+    return base_name(name.split("|")[0])
 
 
 def card_image(name):
@@ -87,6 +106,12 @@ def card_image(name):
             _, st, num = name.split("|")
             req = urllib.request.Request(f"https://api.scryfall.com/cards/{st}/{urllib.parse.quote(num)}", headers=HEADERS)
             data = json.load(urllib.request.urlopen(req))
+        elif "@" in name:
+            # bestimmter Druck: erster Treffer der Suche
+            n, query = name.split("@", 1)
+            q = urllib.parse.urlencode({"q": f'!"{n}" {query}', "order": "released", "dir": "desc"})
+            req = urllib.request.Request(f"https://api.scryfall.com/cards/search?{q}", headers=HEADERS)
+            data = next(c for c in json.load(urllib.request.urlopen(req))["data"] if "image_uris" in c)
         elif is_token(name):
             # aktueller Token-Rahmen ("Token Creature — Goblin")
             q = urllib.parse.urlencode({"q": f'!"{name[6:]}" t:token frame:2015 -is:fullart', "order": "released", "dir": "desc"})
@@ -160,24 +185,24 @@ def finish(frame, rng):
     return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
 
 
-def make_spread():
+def make_spread(out="spread", names=SPREAD, upside=UPSIDE_DOWN):
     rng = np.random.default_rng(1)
     cw = 360
     ch = round(cw * 936 / 672)
     cols, sx, sy = 3, 430, 560
-    rows = math.ceil(len(SPREAD) / cols)
+    rows = math.ceil(len(names) / cols)
     tw, th = 80 + cols * sx, 80 + rows * sy
     table = wood(tw, th, 1).convert("RGBA")
     random.seed(3)
-    for i, name in enumerate(SPREAD):
+    for i, name in enumerate(names):
         img = rounded(card_image(name).resize((cw, ch), Image.LANCZOS), 18)
-        rot = random.uniform(-5, 5) + (180 if i in UPSIDE_DOWN else 0)
+        rot = random.uniform(-5, 5) + (180 if i in upside else 0)
         img = img.rotate(rot, expand=True, resample=Image.BICUBIC)
         x = 60 + (i % cols) * sx + random.randint(-8, 8)
         y = 50 + (i // cols) * sy + random.randint(-8, 8)
         table.alpha_composite(img, (x, y))
     table = table.convert("RGB")
-    table.save(OUT / "spread-table.jpg", quality=85)
+    table.save(OUT / f"{out}-table.jpg", quality=85)
     # Kamera sieht 900x1600 Tischpixel (Maßstab 0.8); Schlangenlinie
     vw, vh = 900, 1600
     path = []
@@ -200,10 +225,39 @@ def make_spread():
         cx, cy = xc - (a * W / 2 + b * H / 2), yc - (d * W / 2 + e * H / 2)
         fr = table.transform((W, H), Image.AFFINE, (a, b, cx, d, e, cy), resample=Image.BILINEAR)
         frames.append(finish(fr, rng))
-    write_y4m(OUT / "spread.y4m", frames)
-    (OUT / "spread.expected.json").write_text(json.dumps(expected(SPREAD), indent=1))
-    (OUT / "spread.duration.json").write_text(json.dumps({"content_s": len(frames) / FPS, "total_s": len(frames) / FPS}))
-    print("spread:", len(frames), "Frames,", len(frames) / FPS, "s")
+    write_y4m(OUT / f"{out}.y4m", frames)
+    (OUT / f"{out}.expected.json").write_text(json.dumps(expected(names), indent=1))
+    (OUT / f"{out}.duration.json").write_text(json.dumps({"content_s": len(frames) / FPS, "total_s": len(frames) / FPS}))
+    print(f"{out}:", len(frames), "Frames,", len(frames) / FPS, "s")
+
+
+def make_spread_close():
+    # Karten in einer Reihe, 1,4 Kartenbreiten Abstand, auf schwach
+    # strukturiertem Filz; die Kamera sieht nur ~1,3 Kartenbreiten und fährt
+    # zweimal hin und zurück (zwischen den Karten kaum Tracking-Punkte)
+    rng = np.random.default_rng(6)
+    cw = 360
+    ch = round(cw * 936 / 672)
+    sx = round(cw * 2.4)
+    vw = 480
+    vh = round(vw * H / W)
+    tw, th = 2 * 200 + (len(CLOSE) - 1) * sx + cw, ch + 600
+    table = felt(tw, th, 9, 1.0).convert("RGBA")
+    random.seed(7)
+    for i, n in enumerate(CLOSE):
+        img = rounded(card_image(n).resize((cw, ch), Image.LANCZOS), 18)
+        img = img.rotate(random.uniform(-3, 3), expand=True, resample=Image.BICUBIC)
+        table.alpha_composite(img, (200 + i * sx, 300 + random.randint(-10, 10)))
+    table = table.convert("RGB")
+    table.save(OUT / "spread-close-table.jpg", quality=85)
+    xs = np.arange(200 + cw / 2, tw - 200 - cw / 2 + 1, 24.0)
+    path = list(xs) + list(xs[::-1][1:-1])
+    yc = 300 + vh / 2 - 40
+    frames = [camera_frame(table, xc, yc + 10 * math.sin(j / 8), 0.02 * math.sin(j / 6), vw, rng) for j, xc in enumerate(path)]
+    write_y4m(OUT / "spread-close.y4m", frames)
+    (OUT / "spread-close.expected.json").write_text(json.dumps(expected(CLOSE), indent=1))
+    (OUT / "spread-close.duration.json").write_text(json.dumps({"content_s": len(frames) / FPS, "total_s": len(frames) / FPS}))
+    print("spread-close:", len(frames), "Frames,", len(frames) / FPS, "s")
 
 
 def camera_frame(table, xc, yc, ang, vw, rng):
@@ -532,6 +586,8 @@ if __name__ == "__main__":
         "spread-text": make_spread_text,
         "spread-dense": make_spread_dense,
         "stack-hard": make_stack_hard,
+        "lands": lambda: make_spread("lands", LANDS, LANDS_UPSIDE_DOWN),
+        "spread-close": make_spread_close,
     }
     for key, job in jobs.items():
         if not only or key in only:

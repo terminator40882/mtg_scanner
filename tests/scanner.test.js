@@ -132,6 +132,21 @@ describe('Scanner: Pause im Menü', () => {
     expect(collection.get('Sol Ring')).toBe(1);
   });
 
+  it('Textzeilen gehen in Tracking-Pixeln an den Ausbreiten-Zähler (Leerstellen)', () => {
+    const { sc } = make();
+    const spy = vi.spyOn(sc.spread, 'onDetections');
+    sc.onVisionMessage(track(1));
+    sc.onOcrMessage({ ...ocrResult(1), lineBoxes: [[600, 300, 30], [100, 50, 20]] });
+    const view = spy.mock.calls[0][2];
+    expect(view.lines).toEqual([[300, 150, 15], [50, 25, 10]]);
+    expect(view.width).toBe(640);
+    expect(view.height).toBe(360);
+    // ohne Textzeilen (älterer Worker): keine Leerstellen-Prüfung
+    sc.onVisionMessage({ ...track(2), reset: false, refId: 1, H: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+    sc.onOcrMessage(ocrResult(2));
+    expect(spy.mock.calls[1][2]).toBe(null);
+  });
+
   it('vollständiger Titel dicht am oberen Rand zählt', () => {
     const { sc, collection } = make();
     sc.onVisionMessage(track(1));

@@ -72,10 +72,16 @@ export function glitchH(a = 0, s = 1, dx = 0, dy = 0) {
 //  ocrEvery/latency: OCR nur jedes n-te Bild, Ergebnis kommt `latency` Bilder später an
 //  flush:   am Ende ausstehende OCR-Ergebnisse noch ausliefern
 //  skip:    wie die App: bekannte Titel (skipRegions) nicht noch einmal lesen
+//  lines:   alle Textzeilen mitschicken wie der OCR-Worker (Leerstellen-Erkennung);
+//           eigener Zufallsstrom, damit die Erkennungen gleich bleiben
+//  hidden(id, i): Karte i in Bild id verdeckt (Hand)
+//  moveAt/move: Karte move.index liegt ab Bild moveAt bei move.to
 //  weitere Optionen: siehe detect()
-export function simulate(cards, path, opts = {}) {
-  const { seed = 1, drift = 0, lossAt = [], walk = 0, persp = 0, jumpAt = -1, jump = [0, 0], glitches = [], ocrEvery = 1, latency = 0, flush = false, skip = false } = opts;
+export function simulate(cards0, path, opts = {}) {
+  const { seed = 1, drift = 0, lossAt = [], walk = 0, persp = 0, jumpAt = -1, jump = [0, 0], glitches = [], ocrEvery = 1, latency = 0, flush = false, skip = false, lines = true, hidden = null, moveAt = -1, move = null } = opts;
   const r = rng(seed);
+  const rl = rng(seed * 7919 + 13);
+  const moved = move ? cards0.map((c, i) => (i === move.index ? { ...c, ...move.to } : c)) : cards0;
   const sc = new (opts.Counter || SpreadCounter)(opts.counter);
   let prevPose = null;
   let prevId = null;
@@ -106,14 +112,32 @@ export function simulate(cards, path, opts = {}) {
     prevPose = P;
     prevId = id;
     if (id % ocrEvery === 0) {
+      const cards = (moveAt >= 0 && id >= moveAt ? moved : cards0).filter((_, i) => !hidden?.(id, i));
       const regions = skip ? sc.skipRegions(id) : [];
       const dets = detect(cards, P, r, opts).filter((d) => !regions.some((s) => Math.hypot(s.cx - d.rect.cx, s.cy - d.rect.cy) < s.r));
-      pending.push([id, dets]);
+      pending.push([id, dets, lines ? textLines(cards, P, rl) : null]);
     }
     while (pending.length && pending[0][0] <= id - latency) sc.onDetections(...pending.shift());
   });
   if (flush) while (pending.length) sc.onDetections(...pending.shift());
   return sc;
+}
+
+// Alle Textzeilen, die die Detektion im Bild findet (auch ungelesene):
+// Titel und Typzeile jeder sichtbaren Karte, 5 % fehlen zufällig
+export function textLines(cards, P, r) {
+  const out = [];
+  for (const c of cards) {
+    const a = c.a || 0;
+    for (const dy of [-0.6, 0.15]) {
+      const px = c.x - Math.sin(a) * CARD_W * dy, py = c.y + Math.cos(a) * CARD_W * dy;
+      const [fx, fy] = applyH(P, px, py);
+      const [ax, ay] = applyH(P, px - Math.sin(a) * 10, py + Math.cos(a) * 10);
+      if (fx < 0 || fx > VIEW_W || fy < 0 || fy > VIEW_H || r() > 0.95) continue;
+      out.push([fx, fy, (TITLE_H * Math.hypot(ax - fx, ay - fy)) / 10]);
+    }
+  }
+  return { lines: out, width: VIEW_W, height: VIEW_H };
 }
 
 export function glitchPersp(px, py) {
@@ -233,8 +257,9 @@ export function visibleShare(P, c) {
 // keine Punkte ("leer", kein neues Bezugsbild). Das erste Bild mit Karten
 // knüpft ans letzte Bezugsbild an, wenn es dieselbe Stelle zeigt, sonst
 // beginnt ein neues Segment.
-export function simulateGaps(cards, path, { seed = 1, detectProb = 0.7, ocrEvery = 6, latency = 6, Counter = SpreadCounter } = {}) {
+export function simulateGaps(cards, path, { seed = 1, detectProb = 0.7, ocrEvery = 6, latency = 6, Counter = SpreadCounter, lines = true } = {}) {
   const r = rng(seed);
+  const rl = rng(seed * 7919 + 13);
   const sc = new Counter();
   let ref = null; // {id, P, cards}
   let lost = false;
@@ -250,7 +275,7 @@ export function simulateGaps(cards, path, { seed = 1, detectProb = 0.7, ocrEvery
       ref = { id, P, cards: seen };
       lost = false;
     }
-    if (id % ocrEvery === 0) pending.push([id, detect(cards, P, r, { detectProb, posNoise: 1 })]);
+    if (id % ocrEvery === 0) pending.push([id, detect(cards, P, r, { detectProb, posNoise: 1 }), lines ? textLines(cards, P, rl) : null]);
     while (pending.length && pending[0][0] <= id - latency) sc.onDetections(...pending.shift());
   });
   while (pending.length) sc.onDetections(...pending.shift());

@@ -139,5 +139,6 @@ export function judgeTitles(boxes, items, { matcher, risky = new Set(), typeLine
     rect: d.rect,
     layout: d.layout || null,
     risky: risky.has(normalize(d.m.alias)),
+    box: d.bi,
   }));
 }
