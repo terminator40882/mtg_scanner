@@ -1,7 +1,8 @@
 name: Build & Deploy (GitHub Pages)
 
-# Gebaut und getestet wird jeder Push. Veröffentlicht wird nur `main`
-# (Settings → Pages → Source: "GitHub Actions").
+# Gebaut und getestet wird jeder Push. Veröffentlicht wird `main` (und der
+# Standard-Branch, falls das noch ein anderer ist).
+# Settings → Pages → Source muss "GitHub Actions" sein.
 on:
   push:
   pull_request:
@@ -49,12 +50,12 @@ jobs:
         run: npm run build
 
       - uses: actions/upload-pages-artifact@v3
-        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        if: github.event_name != 'pull_request' && (github.ref_name == 'main' || github.ref_name == github.event.repository.default_branch)
         with:
           path: dist
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref_name == 'main'
+    if: github.event_name != 'pull_request' && (github.ref_name == 'main' || github.ref_name == github.event.repository.default_branch)
     needs: build
     runs-on: ubuntu-latest
     environment:
