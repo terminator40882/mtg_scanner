@@ -54,13 +54,15 @@ const page = await browser.newPage({ viewport: { width: 412, height: 915 }, devi
 const backend = process.env.BACKEND || 'wasm';
 // TRACE=datei: Debug-Modus an und alle Debug-Ausgaben in die Datei schreiben
 const trace = process.env.TRACE;
-await page.addInitScript(([b, debug]) => {
+// SINGLETON=1: Commander-Modus (jede Karte höchstens einmal)
+const singleton = !!process.env.SINGLETON;
+await page.addInitScript(([b, debug, singleton]) => {
   // TRACE: Eingaben des Ausbreiten-Zählers mitschreiben (zum Nachspielen in Node)
   if (debug) globalThis.__SPREAD_TRACE = true;
   const k = 'mtg-scanner.settings.v1';
   const s = JSON.parse(localStorage.getItem(k) || '{}');
-  if (s.backend !== b || !!s.debug !== debug) localStorage.setItem(k, JSON.stringify({ ...s, backend: b, debug }));
-}, [backend, !!trace]);
+  if (s.backend !== b || !!s.debug !== debug || !!s.singleton !== singleton) localStorage.setItem(k, JSON.stringify({ ...s, backend: b, debug, singleton }));
+}, [backend, !!trace, singleton]);
 const logs = [];
 page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
 page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}`));

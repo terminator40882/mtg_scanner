@@ -118,11 +118,12 @@ export function judgeTitles(boxes, items, { matcher, risky = new Set(), typeLine
   // Lage-Nachweis; aufgefächerte Titel erben ihn vom darunterliegenden
   const titles = [...keep.map((d) => d.bi), ...known];
   const proven = new Set(known);
+  const solid = new Set(keep.filter((d) => !isRisky(d)).map((d) => d.bi));
   for (let pass = 0, changed = true; pass < 8 && changed; pass++) {
     changed = false;
     for (const d of keep) {
       if (d.layout) continue;
-      d.layout = titleLayout(g, d.bi, titles, proven);
+      d.layout = titleLayout(g, d.bi, titles, proven, solid);
       if (d.layout) {
         proven.add(d.bi);
         changed = true;

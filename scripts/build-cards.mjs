@@ -1,6 +1,6 @@
 // Baut public/data/cards.json aus Scryfalls "Oracle Cards"-Bulk-Daten.
 //
-// Format: { updated, cards: [[ausgabeName, alias1, alias2, ...], ...], typeWords: {sub}, risky, extra }
+// Format: { updated, cards: [[ausgabeName, alias1, alias2, ...], ...], typeWords: {sub}, risky, extra, multi }
 //  - ausgabeName: so, wie Moxfield die Karte im Plaintext-Export schreibt
 //  - aliasse: Namen, die physisch als Titel auf einer Kartenseite gedruckt sind
 //  - typeWords.sub: Untertypen (Wörter hinter dem Gedankenstrich der Typzeilen),
@@ -16,6 +16,10 @@
 //  - extra: Vanguard-, Ebenen- und Komplott-Karten. Keine Deck-Karten; nicht im
 //    OCR-Abgleich (ihre Namen stehen oft in Zuschreibungen: "—Urza", "—Serra"),
 //    aber über die manuelle Eingabe auffindbar.
+//  - multi: Karten, die ein Deck öfter als einmal enthalten darf, mit
+//    Höchstzahl (0 = beliebig): Standardländer und Karten mit "A deck can
+//    have any number of / up to seven cards named …". Für den Commander-Modus
+//    (alle anderen Karten höchstens einmal).
 //
 // Nutzung: node scripts/build-cards.mjs [lokale-datei.jsonl(.gz)]
 import { createReadStream, createWriteStream, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -70,6 +74,17 @@ export function entryForCard(card) {
   if (SPLIT_LAYOUTS.has(card.layout)) return [card.name, ...faces];
   if (BACK_FACE_LAYOUTS.has(card.layout)) return [faces[0], faces[1]];
   return [faces[0]];
+}
+
+// Wie oft darf die Karte in ein Deck? 0 = beliebig, sonst Höchstzahl
+const NUMBER_WORDS = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+export function deckLimit(card) {
+  if (/\bBasic\b/.test((card.type_line || '').split(' — ')[0])) return 0;
+  const text = [card.oracle_text || '', ...(card.card_faces || []).map((f) => f.oracle_text || '')].join('\n');
+  if (/deck can have any number of cards named/i.test(text)) return 0;
+  const m = text.match(/deck can have up to (\w+) cards named/i);
+  if (m) return NUMBER_WORDS[m[1].toLowerCase()] || Number(m[1]) || 0;
+  return 1;
 }
 
 // Texte einer Karte für die Gefährdungs-Prüfung sammeln
@@ -127,6 +142,7 @@ async function main() {
   const typeAll = new Set();
   const attributions = new Set();
   const landSub = new Set();
+  const multi = {};
   const bump = (m, w) => m.set(w, (m.get(w) || 0) + 1);
   let lines = 0;
   for await (let line of rl) {
@@ -149,6 +165,8 @@ async function main() {
       extraNames.add(entry[0]);
       continue;
     }
+    const limit = deckLimit(card);
+    if (limit !== 1) multi[entry[0]] = limit;
     const prev = byName.get(entry[0]);
     byName.set(entry[0], prev ? [...new Set([...prev, ...entry])] : entry);
   }
@@ -160,9 +178,9 @@ async function main() {
   // Einzelfälle (Un-Karten mit Fantasie-Typen) weglassen
   const frequent = (m) => [...m].filter(([w, c]) => c >= 2 || landSub.has(w)).map(([w]) => w).sort();
   const typeWords = { sub: frequent(subCount) };
-  writeFileSync(OUT, JSON.stringify({ updated: new Date().toISOString(), cards, typeWords, risky, extra }));
+  writeFileSync(OUT, JSON.stringify({ updated: new Date().toISOString(), cards, typeWords, risky, extra, multi }));
   console.log(
-    `${lines} Oracle-Einträge gelesen, ${cards.length} Karten, ${typeWords.sub.length} Untertyp-Wörter, ${risky.length} gefährdete Titel, ${extra.length} Zusatzkarten nach ${OUT} geschrieben`,
+    `${lines} Oracle-Einträge gelesen, ${cards.length} Karten, ${typeWords.sub.length} Untertyp-Wörter, ${risky.length} gefährdete Titel, ${extra.length} Zusatzkarten, ${Object.keys(multi).length} Mehrfach-Karten nach ${OUT} geschrieben`,
   );
 }
 

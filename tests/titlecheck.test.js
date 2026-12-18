@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { CardMatcher, isKeywordCost } from '../src/lib/matcher.js';
 import { plausibleRead, judgeTitles } from '../src/lib/titlecheck.js';
-import { titleLayout, sameLineNeighbor } from '../src/lib/titles.js';
+import { titleLayout, sameLineNeighbor, selectTitleCandidates } from '../src/lib/titles.js';
 
 const matcher = new CardMatcher([
   ['Forest'],
@@ -15,8 +15,14 @@ const matcher = new CardMatcher([
   ['Flaring Pain'],
   ['Pain // Suffering', 'Pain', 'Suffering'],
   ["Teferi's Wavecaster"],
+  ['Leap'],
+  ['Abrade'],
+  ['Fortitude'],
+  ['Fungal Fortitude'],
+  ['Blaster Mage'],
+  ['Dualcaster Mage'],
 ]);
-const RISKY = new Set(['forest', 'island', 'mountain', 'flash', 'worship', 'pain', 'lightning bolt']);
+const RISKY = new Set(['forest', 'island', 'mountain', 'flash', 'worship', 'pain', 'lightning bolt', 'leap']);
 
 // Box mit linker Kante x, Grundlinie (Mitte) y, Höhe h
 const box = (x, y, w, h = 20, angle = 0) => ({ cx: x + w / 2, cy: y, w, h, angle });
@@ -66,6 +72,28 @@ describe('Matcher: Funktionswörter am Rand', () => {
   });
 });
 
+describe('Matcher: abgeschnittene Titel', () => {
+  it('Ende eines längeren Namens, mitten im Wort begonnen: kein Treffer für den kürzeren', () => {
+    expect(matcher.match('al Fortitude')?.accepted).toBeFalsy();
+    expect(matcher.match('Icaster Mage')?.accepted).toBeFalsy();
+    expect(matcher.match('Fortitude')).toMatchObject({ name: 'Fortitude', accepted: true });
+    expect(matcher.match('Fungal Fortitude')).toMatchObject({ name: 'Fungal Fortitude', accepted: true });
+    expect(matcher.match('Blastor Mage')).toMatchObject({ name: 'Blaster Mage', accepted: true });
+  });
+});
+
+describe('selectTitleCandidates', () => {
+  it('Saga: Text direkt unter dem Titel in kleinerer Schrift, Titel bleibt Kandidat', () => {
+    // Titel h30, 12 px darunter Erinnerungstext h25; Regeltext-Zeilen mit
+    // gleich großen Nachbarn bleiben draußen
+    const boxes = [box(100, 100, 180, 30), box(100, 142, 160, 25), box(100, 400, 200, 24), box(100, 426, 200, 24)];
+    const c = selectTitleCandidates(boxes);
+    expect(c).toContain(0);
+    expect(c).not.toContain(2);
+    expect(c).not.toContain(3);
+  });
+});
+
 describe('titleLayout', () => {
   it('Typzeile darunter, dazwischen das Bild: Nachweis "type"', () => {
     const boxes = [box(40, 100, 80), box(40, 280, 200)];
@@ -96,6 +124,18 @@ describe('titleLayout', () => {
     expect(titleLayout(boxes, 2, [0, 1, 2], proven)).toBe('type');
     proven.add(2);
     expect(titleLayout(boxes, 1, [0, 1, 2], proven)).toBe('fan');
+  });
+});
+
+describe('titleLayout: geschindelte Spalte', () => {
+  it('sicherer Name 4 h darunter, linksbündig: Nachweis "fan", auch ohne Typzeile im Bild', () => {
+    // "Leap" (gefährdet), darunter "Abrade"; die unterste Karte der Spalte liegt außerhalb
+    const boxes = [box(40, 100, 40), box(40, 180, 60)];
+    expect(judge(boxes, [[0, 'Leap'], [1, 'Abrade']]).find((d) => d.name === 'Leap')).toMatchObject({ layout: 'fan' });
+  });
+  it('gefährdeter Name darunter ohne Nachweis, oder Zeilen zu dicht: kein Nachweis', () => {
+    expect(judge([box(40, 100, 40), box(40, 180, 60)], [[0, 'Leap'], [1, 'Island']]).find((d) => d.name === 'Leap').layout).toBe(null);
+    expect(judge([box(40, 100, 40), box(40, 140, 60)], [[0, 'Leap'], [1, 'Abrade']]).find((d) => d.name === 'Leap').layout).toBe(null);
   });
 });
 

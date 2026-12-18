@@ -1,6 +1,6 @@
 import './styles.css';
 import { Camera, pickDefaultCamera } from './camera.js';
-import { Collection } from './lib/collection.js';
+import { Collection, deckLimitFor } from './lib/collection.js';
 import { CardMatcher } from './lib/matcher.js';
 import { Overlay } from './ui/overlay.js';
 import { ListView } from './ui/list.js';
@@ -20,6 +20,7 @@ const settings = {
   sound: true,
   vibrate: true,
   debug: false,
+  singleton: false,
   mode: 'spread',
   ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'),
 };
@@ -280,6 +281,17 @@ $('set-backend').value = settings.backend;
 $('set-sound').checked = settings.sound;
 $('set-vibrate').checked = settings.vibrate;
 $('set-debug').checked = settings.debug;
+$('set-singleton').checked = settings.singleton;
+// Commander-Modus: jede Karte höchstens einmal (Standardländer und Karten
+// wie "Relentless Rats" beliebig oft, laut cards.json)
+let multi = null;
+const applySingleton = () => (scanner.deckLimit = settings.singleton ? deckLimitFor(multi) : null);
+applySingleton();
+$('set-singleton').addEventListener('change', (e) => {
+  settings.singleton = e.target.checked;
+  saveSettings();
+  applySingleton();
+});
 $('set-camera').addEventListener('change', async (e) => {
   settings.camera = e.target.value;
   saveSettings();
@@ -334,6 +346,8 @@ async function boot() {
     .then((d) => {
       // manuelle Eingabe: auch Vanguard-, Ebenen- und Komplott-Karten
       matcher = new CardMatcher([...d.cards, ...(d.extra || []).map((n) => [n])]);
+      multi = d.multi || null;
+      applySingleton();
       $('about').textContent = `${d.cards.length.toLocaleString('de')} Kartennamen (Stand ${d.updated.slice(0, 10)}) · App-Build ${__BUILD_DATE__} · Kartendaten: Scryfall · OCR: PaddleOCR (Apache-2.0)`;
     });
   step(25, 'Lade Texterkennung (einmalig ~15–35 MB) …');

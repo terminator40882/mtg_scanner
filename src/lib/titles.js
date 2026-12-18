@@ -14,7 +14,8 @@ function angleDiff(a, b) {
 // Nachbarn einer Box in Richtung ihrer Normalen (beide Seiten).
 // Rückgabe: {before: minimaler Abstand auf der einen Seite, after: auf der anderen}
 // in Einheiten der Box-Höhe (Infinity = kein Nachbar)
-export function perpendicularGaps(boxes, i) {
+// minRel: nur Nachbarn mit mindestens dieser relativen Schrifthöhe zählen
+export function perpendicularGaps(boxes, i, minRel = 0.6) {
   const b = boxes[i];
   const ux = Math.cos(b.angle), uy = Math.sin(b.angle);
   const vx = -uy, vy = ux;
@@ -22,7 +23,7 @@ export function perpendicularGaps(boxes, i) {
   for (let j = 0; j < boxes.length; j++) {
     if (j === i) continue;
     const o = boxes[j];
-    if (o.h < 0.6 * b.h || o.h > 1.8 * b.h) continue; // nur ähnlich große Schrift zählt
+    if (o.h < minRel * b.h || o.h > 1.8 * b.h) continue; // nur ähnlich große Schrift zählt
     if (angleDiff(o.angle, b.angle) > 0.26) continue;
     const dx = o.cx - b.cx, dy = o.cy - b.cy;
     const along = dx * ux + dy * uy;
@@ -40,19 +41,44 @@ export function isIsolated(gaps, minGap = 0.8) {
   return gaps.before >= minGap && gaps.after >= minGap;
 }
 
+// Zeile ähnlicher Höhe 5–12 Höhen über Box i, linke Kanten höchstens 1,5
+// Höhen auseinander: i ist wohl die Typzeile dieser Karte. (Bei einer Karte
+// auf dem Kopf läge der Titel darunter; dann bleibt es beim Kandidaten.)
+function titleAbove(boxes, i) {
+  const b = boxes[i];
+  const h = Math.max(b.h, 1);
+  return boxes.some((o, j) => {
+    if (j === i || o.h < 0.85 * h || o.h > 1.33 * h || angleDiff(o.angle, b.angle) > 0.15) return false;
+    const c = Math.cos(b.angle), s = Math.sin(b.angle);
+    const dx = o.cx - b.cx, dy = o.cy - b.cy;
+    const u = dx * c + dy * s, v = -dx * s + dy * c;
+    return v <= -5 * h && v >= -12 * h && Math.abs(u - o.w / 2 + b.w / 2) <= 1.5 * h;
+  });
+}
+
 // Liefert Indizes der Titel-Kandidaten, nach Priorität sortiert.
 // skip: Liste von Kreisen {cx, cy, r}, deren Inhalt schon bekannt ist
 export function selectTitleCandidates(boxes, { max = 40, minHeight = 7, minGap = 0.8, skip = [] } = {}) {
   const out = [];
+  const relaxed = [];
   for (let i = 0; i < boxes.length; i++) {
     const b = boxes[i];
     if (b.h < minHeight) continue;
     if (b.w / b.h < 1.4) continue;
     if (skip.some((s) => Math.hypot(s.cx - b.cx, s.cy - b.cy) < s.r)) continue;
     const gaps = perpendicularGaps(boxes, i);
-    if (!isIsolated(gaps, minGap)) continue;
-    out.push({ i, prio: b.score * Math.min(b.h, 40) });
+    const prio = b.score * Math.min(b.h, 40);
+    if (isIsolated(gaps, minGap)) out.push({ i, prio });
+    // Kleinere Schrift dicht auf einer Seite, die andere Seite frei: Titel
+    // mit Text direkt darunter (Sagas, Klassen). Regeltext hat gleich große
+    // Nachbarn; Typzeilen haben ihren Titel darüber.
+    else if (Math.max(gaps.before, gaps.after) >= minGap && isIsolated(perpendicularGaps(boxes, i, 0.9), minGap) && !titleAbove(boxes, i)) relaxed.push({ i, prio: prio * 0.5 });
   }
+  // nur in Titelgröße (Fußzeilen, Stärke/Widerstand u. Ä. sind kleiner);
+  // ohne Vergleich (Nahaufnahme einer Karte) alle
+  const hs = out.map((o) => boxes[o.i].h).sort((a, b) => a - b);
+  const typical = hs.length >= 2 ? hs[hs.length >> 1] : 0;
+  for (const r of relaxed) if (boxes[r.i].h >= 0.85 * typical) out.push(r);
   out.sort((a, b) => b.prio - a.prio);
   return out.slice(0, max).map((o) => o.i);
 }
@@ -108,7 +134,7 @@ export function sameLineNeighbor(boxes, i, side = -1, maxGap = 1.0) {
 //  'fan':  ein weiterer Titel (Index in `titles`, mit Nachweis) 1,5–7 h
 //          darunter, linksbündig, ähnlich hoch, dazwischen nichts
 // titles: Indizes anderer erkannter Titel; proven: Set der Indizes mit Nachweis
-export function titleLayout(boxes, i, titles = [], proven = new Set()) {
+export function titleLayout(boxes, i, titles = [], proven = new Set(), solid = new Set()) {
   const b0 = boxes[i];
   const h = Math.max(b0.h, 1);
   const left = -b0.w / 2;
@@ -145,12 +171,16 @@ export function titleLayout(boxes, i, titles = [], proven = new Set()) {
     if (p.v >= 5 * h && p.v <= 18 * h && aligned(o, p) && bandEmpty(b, 0.9 * h, p.v - 0.9 * h, 0.5)) return 'type';
   }
   for (const j of titles) {
-    if (j === i || !proven.has(j)) continue;
+    // Darunterliegender Titel mit Nachweis, oder ein sicherer Name (nicht
+    // gefährdet) mit Abstand wie in einer geschindelten Spalte: Regeltext
+    // hat dichtere Zeilen, und ein Name allein auf einer Zeile ist dort selten
+    const ok = proven.has(j) ? 1.5 : solid.has(j) ? 2.5 : 0;
+    if (j === i || !ok) continue;
     const o = boxes[j];
     if (o.h < 0.75 * h || o.h > 1.33 * h || angleDiff(o.angle, b0.angle) > (short ? 0.3 : 0.15)) continue;
     const b = o.w >= 3 * o.h ? frame(o) : b0;
     const p = local(b, o);
-    if (p.v >= 1.5 * h && p.v <= 7 * h && aligned(o, p) && bandEmpty(b, 0.8 * h, p.v - 0.8 * h, 0.3)) return 'fan';
+    if (p.v >= ok * h && p.v <= 7 * h && aligned(o, p) && bandEmpty(b, 0.8 * h, p.v - 0.8 * h, 0.3)) return 'fan';
   }
   return null;
 }

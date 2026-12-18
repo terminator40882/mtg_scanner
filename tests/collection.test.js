@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { Collection, toMoxfield } from '../src/lib/collection.js';
+import { Collection, toMoxfield, deckLimitFor, capCounts } from '../src/lib/collection.js';
 
 class MemStorage {
   constructor() { this.m = new Map(); }
@@ -107,5 +107,28 @@ describe('Collection – Sammeländerungen', () => {
     const u = c.undo();
     expect(u.group).toEqual([{ name: 'B', delta: 1 }]);
     expect(c.toMoxfield()).toBe('1 B\n2 Z');
+  });
+});
+
+describe('Commander-Modus', () => {
+  const multi = { Island: 0, 'Relentless Rats': 0, 'Seven Dwarves': 7 };
+
+  it('Höchstzahl je Karte: Standardländer und Ausnahmen laut Kartendaten', () => {
+    const limit = deckLimitFor(multi);
+    expect(limit('Sol Ring')).toBe(1);
+    expect(limit('Island')).toBe(Infinity);
+    expect(limit('Relentless Rats')).toBe(Infinity);
+    expect(limit('Seven Dwarves')).toBe(7);
+    // ohne Kartendaten: Standardländer
+    expect(deckLimitFor()('Snow-Covered Mountain')).toBe(Infinity);
+    expect(deckLimitFor()('Mountain Goat')).toBe(1);
+  });
+
+  it('Live-Zählung wird gekappt, auch gegen den festen Teil der Liste', () => {
+    const limit = deckLimitFor(multi);
+    const live = new Map([['Sol Ring', 2], ['Island', 7], ['Seven Dwarves', 9], ['Opt', 1], ['Ponder', 1]]);
+    const base = (n) => (n === 'Opt' ? 1 : 0);
+    expect([...capCounts(live, limit, base)]).toEqual([['Sol Ring', 1], ['Island', 7], ['Seven Dwarves', 7], ['Ponder', 1]]);
+    expect(capCounts(live, null)).toBe(live);
   });
 });

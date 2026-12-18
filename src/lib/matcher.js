@@ -192,7 +192,23 @@ export class CardMatcher {
     const aliasLen = normalize(alias).replace(/ /g, '').length;
     // Kurze Namen brauchen eine höhere Ähnlichkeit (z.B. "Flying" ≠ "Fling")
     const need = aliasLen <= 4 ? 0.95 : aliasLen <= 7 ? 0.88 : minScore;
-    const accepted = score >= need && (margin >= 0.04 || score >= 0.97);
+    let accepted = score >= need && (margin >= 0.04 || score >= 0.97);
+    // Abgeschnittener Titel: Der Text ist das Ende eines längeren Namens und
+    // beginnt mitten in dessen Wort ("al Fortitude" aus "Fungal Fortitude",
+    // "Icaster Mage" aus "Dualcaster Mage"; Anfang verdeckt). Passt er dazu
+    // besser als zum besten Namen, nicht den kürzeren nehmen; der
+    // ganze Titel kommt in einem anderen Bild.
+    if (accepted)
+      for (const id of this.candidates(norm)) {
+        const a = this.aliases[id];
+        const cut = a.norm.length - norm.length - 1;
+        if (a.output === name || cut < 0 || !/[a-z0-9]/.test(a.norm[cut])) continue;
+        const tail = similarity(norm, a.norm.slice(cut + 1));
+        if (tail > score && tail >= 0.85) {
+          accepted = false;
+          break;
+        }
+      }
     return { name, alias, score, margin, accepted, text: norm };
   }
 

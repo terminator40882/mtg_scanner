@@ -114,8 +114,17 @@ function typeLineEchoes(items, theta, extra = () => false) {
   const m = Math.atan2(ss, sc), c = Math.cos(m), s = Math.sin(m);
   const down = (d) => -d.x * s + d.y * c;
   const done = [];
+  // Liegt ein anderer Titel zwischen beiden, ist es keine Typzeile: Die läge
+  // dann unter dieser Karte (geschindelte Spalte mit zwei gleichen Ländern)
+  const between = (t, d) =>
+    items.some((o) => {
+      if (o === t || o === d || o.name === d.name) return false;
+      const ax = d.x - t.x, ay = d.y - t.y, l2 = ax * ax + ay * ay || 1;
+      const k = ((o.x - t.x) * ax + (o.y - t.y) * ay) / l2;
+      return k > 0.15 && k < 0.85 && Math.abs((o.x - t.x) * ay - (o.y - t.y) * ax) / Math.sqrt(l2) < 0.3 * t.unit;
+    });
   for (const d of [...items].sort((a, b) => down(a) - down(b))) {
-    if (d.risky && (done.some((t) => !out.has(t) && t.name === d.name && inTypeLine(t, theta(t), d.x, d.y)) || extra(d))) out.add(d);
+    if (d.risky && (done.some((t) => !out.has(t) && t.name === d.name && inTypeLine(t, theta(t), d.x, d.y) && !between(t, d)) || extra(d))) out.add(d);
     done.push(d);
   }
   return out;
@@ -125,6 +134,8 @@ function typeLineEchoes(items, theta, extra = () => false) {
 // Nachweis, dass er hier als Titel steht (Typzeile darunter, Fächer): legt
 // keine Karte an und zählt nicht als gleichzeitig gesehen
 const unproven = (d) => !!d.risky && !d.layout;
+// Text ist genau der Name (kein Lesefehler-Abgleich), sicher gelesen
+const exactRead = (d) => d.score >= 0.999 && d.conf >= 0.95;
 
 export class SpreadCounter {
   constructor(opts = {}) {
@@ -137,6 +148,12 @@ export class SpreadCounter {
       confirmHits: 2,
       instantConfirmScore: 0.97,
       instantConfirmConf: 0.95,
+      scaleRecent: 15, // Bilder: Bezug für die Kartengröße
+      scaleGuard: 1.6, // Kartengröße im Bild weicht um mehr als diesen Faktor von der bekannten ab: Abbildung kaputt
+      smallTitle: 0.75, // Titel kleiner als dieser Anteil der üblichen Titelhöhe im Bild: nicht sofort zählen
+      // Commander-Modus: name -> Höchstzahl im Deck (Standardländer Infinity),
+      // sonst null. Gleichnamige Lesungen sind dann dieselbe Karte.
+      deckLimit: null,
       relocalizeMin: 2,
       historySize: 120,
       // Neu ausrichten (Strecken in Kartenbreiten, s = Kamerafahrt seit der
@@ -153,12 +170,15 @@ export class SpreadCounter {
       isolationRadius: 0.6, // aufgefächerte Karten (enger als das) taugen nicht als Gegenbeweis
       distinctHits: 2, // so oft gelesen muss eine Karte sein, um zusätzlich zu zählen
       misreadRatio: 3, // andere Karte am selben Platz so viel öfter gelesen: Lesefehler
+      exactReads: 2, // ... außer (Commander) der Name wurde so oft fehlerfrei gelesen
       nearestRatio: 0.5, // Reihen gleicher Karten: nächste Landmarke, wenn so viel näher als die zweite
       weakTravel: 1.0, // ... das bestätigt die Position nur nach so wenig Weg seit der letzten Bestätigung
       bigShift: 0.5, // größere Korrektur (Kartenbreiten) nur über eine Karte, die es nur einmal gibt
       shockMin: 0.4, // Sprung im Tracking: so weit (Kartenbreiten) in einem Bild ...
       shockRatio: 5, // ... und so viel weiter als die Bewegung davor
       shockTravel: 30, // so lange (Weg) bleibt die Gegenhypothese "kein Sprung" offen
+      settleMin: 3, // ungeklärter Sprung: so viele seither angelegte Karten mit bekanntem eindeutigem Namen ...
+      settleShare: 0.6, // ... und mindestens dieser Anteil: dieselbe Auslage
       // Leerstellen (Kartenbreiten): Titel so weit im Bildinneren, kein Zeilen-
       // Mittelpunkt näher als missRadius -> dort liegt keine Karte
       missMarginX: 0.35,
@@ -208,6 +228,7 @@ export class SpreadCounter {
     // Segment 0 ist die Welt
     this.segments.set(this.seg, { merged: this.seg === 0, toWorld: this.seg === 0 ? IDENTITY : null });
     this.anchorTravel = this.travel; // neues Koordinatensystem: Position per Definition sicher
+    if (this.shock) this.settleShock(this.shock.seg, this.shock);
     this.shock = null;
     return this.seg;
   }
@@ -221,6 +242,7 @@ export class SpreadCounter {
       H = null;
       reset = true;
     }
+
     if (reset || this.seg < 0) {
       this.newSegment();
       entry = { seg: this.seg, W: IDENTITY };
@@ -267,6 +289,24 @@ export class SpreadCounter {
     return true;
   }
 
+  // Erwartete Kartengröße: zuletzt gesehene Karten (die Auslage ist nicht
+  // überall gleich groß abgebildet), sonst alle des Segments; null ohne
+  // bestätigte Karte
+  scaleRef(seg) {
+    if (!this.opts.scaleGuard || !this.instances.some((i) => i.seg === seg && i.confirmed)) return null;
+    const recent = this.instances.filter((i) => i.seg === seg && !i.name.includes(' // ') && this.frameCounter - i.lastFrame <= this.opts.scaleRecent).map((i) => i.unit).sort((a, b) => a - b);
+    return recent.length >= 3 ? recent[recent.length >> 1] : this.typicalUnit(seg);
+  }
+
+  scaleBroken(dets, seg) {
+    const ref = this.scaleRef(seg), g = this.opts.scaleGuard;
+    // Split-Karten ("Fire // Ice") haben kleinere Titel: nicht mitmessen
+    const u = dets.filter((d) => d.score >= 0.9 && !d.name.includes(' // ')).map((d) => d.unit).sort((a, b) => a - b);
+    if (!ref || !u.length) return false;
+    const m = u[u.length >> 1];
+    return m > g * ref || m * g < ref;
+  }
+
   // Typische Kartenbreite im Segment (Median), Ersatzwert vor der ersten Karte
   typicalUnit(seg) {
     const u = this.instances.filter((i) => i.seg === seg).map((i) => i.unit).sort((a, b) => a - b);
@@ -309,6 +349,15 @@ export class SpreadCounter {
     const perName = new Map();
     for (const d of dets) if (this.isStrong(d) && !unproven(d)) perName.set(d.name, (perName.get(d.name) || 0) + 1);
     for (const [n, c] of perName) if (c > (this.maxSimultaneous.get(n) || 0)) this.maxSimultaneous.set(n, c);
+
+    // Kartengröße auf dem Tisch hängt nicht vom Zoom ab. Weicht sie im Bild
+    // stark von der bekannten ab, ist die Abbildung kaputt (verzerrte
+    // Homographie beim Drehen des Handys): Positionen wären Unsinn und jede
+    // Karte käme ein zweites Mal hinzu.
+    if (this.scaleBroken(dets, seg)) {
+      this.stats.scaleBroken = (this.stats.scaleBroken || 0) + 1;
+      return { used: false, reason: 'scale' };
+    }
 
     // Neu ausrichten: bekannte Karten ziehen die Kameraposition gerade
     const travel = fr.travel ?? this.travel;
@@ -360,9 +409,16 @@ export class SpreadCounter {
       if (trusted) inst.anchoredHits++;
     }
     const seen = [...assigned.values()];
+    // Deutlich kleinere Schrift als die übrigen Titel im Bild: eher ein Wort
+    // aus anderem Text oder ein Rest ("Fortitude" aus "Fungal Fortitude").
+    // Zählt erst nach einer zweiten Lesung. Split-Karten ("Fire // Ice")
+    // haben kleinere Titel.
+    const hs = dets.filter((d) => this.isStrong(d)).map((d) => d.rect.h).sort((a, b) => a - b);
+    const typicalH = hs.length >= 3 ? hs[hs.length >> 1] : 0;
     dets.forEach((d, di) => {
       if (assigned.has(di) || snapped.has(di) || (hold instanceof Set && hold.has(d.k)) || unproven(d)) return;
       const inst = this.createInstance(d, seg);
+      if (d.rect.h < this.opts.smallTitle * typicalH && !d.name.includes(' // ')) inst.confirmed = this.opts.confirmHits <= 1;
       if (this.shock?.seg === seg && travel >= this.shock.travel) inst.shock = this.shock.id;
       inst.anchoredHits = trusted ? 1 : 0;
       inst.bornTravel = travel;
@@ -465,8 +521,9 @@ export class SpreadCounter {
       // vermissten Karte, war der Sprung falsch (die Leerstelle ist der Beleg,
       // auch mit nur einer Karte im Bild). Sonst entscheidet die Gegenhypothese.
       const sh = this.shock;
-      const U = matMul(sh.a, matInv(sh.b));
-      const fits = pairs.every((p) => {
+      const binv = matInv(sh.b);
+      const U = binv ? matMul(sh.a, binv) : null;
+      const fits = U && pairs.every((p) => {
         const [x, y] = applyH(U, p.d.x, p.d.y);
         return Math.hypot(x - p.A.x, y - p.A.y) < 0.3 * p.A.unit;
       });
@@ -539,9 +596,12 @@ export class SpreadCounter {
     if (!sh || sh.seg !== seg || travel < sh.travel) return null;
     if (travel - sh.travel > this.opts.shockTravel) {
       this.shock = null;
+      this.settleShock(seg, sh);
       return null;
     }
-    const U = matMul(sh.a, matInv(sh.b));
+    const binv = matInv(sh.b);
+    if (!binv) return null; // entartete Abbildung: keine Gegenhypothese
+    const U = matMul(sh.a, binv);
     const alt = place(matMul(U, fr.W));
     const mine = this.instances.filter((i) => i.seg === seg);
     const moved = mine.map((i) => (i.shock === sh.id ? { ...i, ...this.mapInstance(i, U) } : i));
@@ -576,6 +636,32 @@ export class SpreadCounter {
   // Sprung zurücknehmen: Bilder seit dem Sprung und die seitdem angelegten
   // Karten an die richtige Stelle; was dabei auf einer bekannten Karte landet,
   // war ein Phantom
+  // Sprung bleibt ungeklärt (weder "Sprung" noch "kein Sprung" passt, z. B.
+  // Maßstab beim Drehen des Handys falsch): Sind die meisten seither
+  // angelegten Karten eindeutige Namen, die es schon gibt, war es dieselbe
+  // Auslage an falscher Stelle. Dann gehen sie in den bekannten auf.
+  settleShock(seg, sh) {
+    const o = this.opts;
+    const tagged = this.instances.filter((i) => i.seg === seg && i.shock === sh.id);
+    for (const i of tagged) delete i.shock;
+    const pairs = [];
+    for (const p of tagged) {
+      if (BASIC_LAND.test(p.name)) continue;
+      const same = this.instances.filter((q) => q !== p && q.seg === seg && q.name === p.name);
+      if (same.length === 1 && same[0].confirmed && !tagged.includes(same[0])) pairs.push([same[0], p]);
+    }
+    if (pairs.length < o.settleMin || pairs.length < o.settleShare * tagged.length) return;
+    // Lesungen mit ungeklärter Lage bestätigen die Karte, stärken sie aber
+    // nicht gegen ihre Nachbarn (misread vergleicht die Zahl der Lesungen)
+    for (const [keep, drop] of pairs) {
+      const hits = keep.hits;
+      this.absorb(keep, drop);
+      keep.hits = hits;
+      this.instances = this.instances.filter((i) => i !== drop);
+      this.stats.merged++;
+    }
+  }
+
   undoShock(seg, U, sh) {
     this.shock = null;
     this.stats.unjumped++;
@@ -884,8 +970,10 @@ export class SpreadCounter {
   absorb(keep, drop) {
     keep.hits += drop.hits;
     keep.anchoredHits = (keep.anchoredHits || 0) + (drop.anchoredHits || 0);
-    keep.confirmed = keep.confirmed || drop.confirmed;
+    // zwei einzelne Lesungen derselben Karte: zusammen zweimal gelesen
+    keep.confirmed = keep.confirmed || drop.confirmed || keep.hits >= this.opts.confirmHits;
     keep.bestScore = Math.max(keep.bestScore, drop.bestScore);
+    keep.exact = (keep.exact || 0) + (drop.exact || 0);
     keep.lastFrame = Math.max(keep.lastFrame, drop.lastFrame);
     for (const x of drop.aliases) keep.aliases.add(x);
     for (const x of drop.coSeen) keep.coSeen.add(x);
@@ -914,6 +1002,7 @@ export class SpreadCounter {
       miss: 0,
       missNow: false,
       bestScore: d.score,
+      exact: exactRead(d) ? 1 : 0, // Lesungen, deren Text genau der Name ist
       coSeen: new Set(),
       together: new Set(), // andersnamige Instanzen im selben Bild gelesen
       anchoredHits: 1, // Treffer in Bildern mit sicherer Position (setzt onDetections)
@@ -961,6 +1050,7 @@ export class SpreadCounter {
     inst.miss = 0;
     inst.missNow = false;
     inst.bestScore = Math.max(inst.bestScore, d.score);
+    if (exactRead(d)) inst.exact = (inst.exact || 0) + 1;
     if (inst.hits >= this.opts.confirmHits) inst.confirmed = true;
   }
 
@@ -1158,6 +1248,34 @@ export class SpreadCounter {
         out.set(n, best);
       }
     for (const [n, c] of this.maxSimultaneous) if (out.has(n) || c >= 2) out.set(n, Math.max(out.get(n) || 0, c));
+    return this.capToDeck(out);
+  }
+
+  // Commander-Modus: Eine Karte, die es im Deck nur einmal gibt, ist überall
+  // dieselbe. Ihre Lesungen zählen zusammen, auch wenn sie bei verzerrter
+  // Lage an verschiedenen Stellen eingetragen wurden (je einmal gelesen:
+  // zusammen bestätigt). Mehr als erlaubt zählt nie.
+  // Eine Lesung, die nach Lage eine andere Karte überdeckt (misread), zählt
+  // mit, wenn der Name noch an anderer Stelle gelesen wurde: Bei verzerrter
+  // Lage landet eine Karte auch mal über einer anderen.
+  capToDeck(out) {
+    const limit = this.opts.deckLimit;
+    if (!limit) return out;
+    const echoes = new Map();
+    const isEcho = (i) => {
+      if (!echoes.has(i.seg)) echoes.set(i.seg, this.echoes(i.seg));
+      return echoes.get(i.seg).has(i);
+    };
+    const by = new Map(); // name -> {hits, free}
+    for (const i of this.instances) {
+      if (limit(i.name) === Infinity || isEcho(i)) continue;
+      const e = by.get(i.name) || { hits: 0, free: 0 };
+      e.hits += i.hits;
+      if (!this.misread(i)) e.free++;
+      by.set(i.name, e);
+    }
+    for (const [n, e] of by) if (!out.get(n) && e.free && e.hits >= this.opts.confirmHits) out.set(n, 1);
+    for (const [n, c] of out) out.set(n, Math.min(c, limit(n)));
     return out;
   }
 
@@ -1179,6 +1297,12 @@ export class SpreadCounter {
   // Wurden beide im selben Bild gelesen, sind es zwei Karten (Fächer).
   misread(inst) {
     const o = this.opts;
+    // Commander: Zweimal genau dieser Name gelesen, und die Karte gibt es nur
+    // einmal: kein Lesefehler, sondern eine eigene Karte dicht neben der
+    // anderen (überlappend ausgelegte Spalte). Doppelte verhindert die
+    // Obergrenze; ohne sie schützt die Regel auch vor falsch verorteten
+    // Doppelten und bleibt.
+    if (o.deckLimit && o.deckLimit(inst.name) === 1 && (inst.exact || 0) >= o.exactReads) return false;
     const words = ` ${inst.name.toLowerCase()} `;
     return this.instances.some((b) => {
       if (b === inst || b.seg !== inst.seg || b.name === inst.name || b.together.has(inst.id) || inst.together.has(b.id)) return false;

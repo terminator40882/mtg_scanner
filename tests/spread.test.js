@@ -361,6 +361,87 @@ describe('SpreadCounter', () => {
 // Härtetests: schwierige Aufnahme-Situationen, jeweils über mehrere Zufallsläufe.
 // Gezählt wird, wie viele Läufe exakt stimmen (Messwerte im Kommentar: vorher → jetzt
 // bei 20 Läufen).
+describe('SpreadCounter: echtes Video (geschindelte Spalten, Commander)', () => {
+  const I = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const det = (name, cx, cy, o = {}) => ({ name, alias: name, score: 1, conf: 0.96, rect: { cx, cy, w: 60, h: TITLE_H, angle: 0 }, ...o });
+  const run = (sc, frames) => {
+    let id = sc.lastId ?? 0;
+    for (const f of frames) {
+      if (f === 'reset') sc.onTrack({ id: id++, reset: true });
+      else {
+        sc.onTrack(id ? { id, refId: id - 1, H: I } : { id, reset: true });
+        sc.onDetections(id++, f, null);
+      }
+    }
+    sc.lastId = id;
+    return sc;
+  };
+  const deckLimit = (n) => (/^(island|mountain)$/i.test(n) ? Infinity : 1);
+
+  it('Commander: dieselbe Karte, je einmal an verschiedenen Stellen gelesen, zählt einmal', () => {
+    const others = [det('Opt', 300, 100), det('Ponder', 300, 250), det('Negate', 450, 100)];
+    const weak = (x, y) => det("Champion's Helm", x, y, { score: 0.95 }); // nicht sofort bestätigt
+    const frames = [[...others, weak(100, 100)], [...others], 'reset', [weak(500, 300)]];
+    expect(counts(run(new SpreadCounter(), frames))["Champion's Helm"]).toBeUndefined();
+    expect(counts(run(new SpreadCounter({ deckLimit }), frames))["Champion's Helm"]).toBe(1);
+    // nie mehr als erlaubt
+    const twice = [[det('Opt', 100, 100), det('Opt', 300, 100), det('Island', 100, 300, { risky: true, layout: 'type' }), det('Island', 300, 300, { risky: true, layout: 'type' })]];
+    expect(counts(run(new SpreadCounter({ deckLimit }), [...twice, ...twice]))).toEqual({ Island: 2, Opt: 1 });
+  });
+
+  it('Titel in deutlich kleinerer Schrift als die übrigen zählt erst nach zweiter Lesung', () => {
+    const base = [det('Opt', 100, 100), det('Ponder', 300, 100), det('Negate', 500, 100)];
+    const small = det('Fortitude', 300, 300, { rect: { cx: 300, cy: 300, w: 40, h: TITLE_H * 0.6, angle: 0 } });
+    expect(counts(run(new SpreadCounter(), [[...base, small]])).Fortitude).toBeUndefined();
+    expect(counts(run(new SpreadCounter(), [[...base, small], [...base, small]])).Fortitude).toBe(1);
+  });
+
+  it('zwei gleiche Länder in einer Spalte, andere Titel dazwischen: keine Typzeile', () => {
+    // Island, drei Karten, Island (1,3 Kartenbreiten tiefer, leicht schräg
+    // versetzt wie auf einer verzerrten Karte): beide zählen
+    const col = [det('Island', 100, 100, { risky: true, layout: 'fan' }), det('Opt', 100, 136), det('Ponder', 104, 172), det('Negate', 110, 208), det('Island', 130, 232, { risky: true, layout: 'fan' })];
+    expect(counts(run(new SpreadCounter(), [col, col])).Island).toBe(2);
+  });
+
+  it('Kartengröße passt nicht zur Auslage (kaputte Abbildung beim Drehen): Bild zählt nicht', () => {
+    const base = [det('Opt', 100, 100), det('Ponder', 300, 100), det('Negate', 500, 100)];
+    // Tracking meldet 2× Zoom, die Titel im Bild sind aber gleich groß
+    // geblieben: Die Karten wären auf dem Tisch halb so groß -> Unsinn
+    const feed = (sc, H, frames) => {
+      for (const f of frames) {
+        const id = sc.lastId++;
+        sc.onTrack({ id, refId: id - 1, H });
+        sc.onDetections(id, f, null);
+      }
+      return sc;
+    };
+    const broken = [base, base, [...base, det('Thoughtseize', 300, 250)]];
+    const make = (opts) => run(new SpreadCounter(opts), [base, base]);
+    const want = { Opt: 1, Ponder: 1, Negate: 1 };
+    expect(counts(feed(make({}), [2, 0, 0, 0, 2, 0, 0, 0, 1], broken))).toEqual(want);
+    expect(counts(feed(make({ scaleGuard: 0 }), [2, 0, 0, 0, 2, 0, 0, 0, 1], broken))).not.toEqual(want);
+    // Echter Zoom (Titel im Bild doppelt so groß, Abstände auch): zählt weiter
+    const zoom = (d) => det(d.name, d.rect.cx * 2, d.rect.cy * 2, { rect: { ...d.rect, cx: d.rect.cx * 2, cy: d.rect.cy * 2, h: TITLE_H * 2, w: 120 } });
+    const near = [...base, det('Thoughtseize', 300, 250)].map(zoom);
+    expect(counts(feed(feed(make({}), [2, 0, 0, 0, 2, 0, 0, 0, 1], [near]), I, [near]))).toEqual({ ...want, Thoughtseize: 1 });
+  });
+
+  it('ungeklärter Tracking-Sprung: seither angelegte bekannte Karten gehen in den bekannten auf', () => {
+    const names = ['Opt', 'Ponder', 'Negate', 'Radiate'];
+    const sc = run(new SpreadCounter(), [names.map((n, i) => det(n, 100 + i * 125, 100))]);
+    const sh = { id: 99, seg: 0 };
+    for (const [i, n] of names.entries()) Object.assign(sc.createInstance({ name: n, alias: n, score: 1, conf: 0.96, x: 900 + i * 300, y: 900, unit: 100, theta: 0 }, 0), { shock: 99, hits: 2, confirmed: true });
+    expect(counts(sc).Opt).toBe(2);
+    sc.settleShock(0, sh);
+    expect(counts(sc)).toEqual({ Negate: 1, Opt: 1, Ponder: 1, Radiate: 1 });
+    // Gegenprobe: überwiegend neue Namen → echte neue Karten, bleiben
+    const sc2 = run(new SpreadCounter(), [names.map((n, i) => det(n, 100 + i * 125, 100))]);
+    for (const [i, n] of ['Opt', 'Sol Ring', 'Brainstorm', 'Counterspell', 'Shock'].entries()) Object.assign(sc2.createInstance({ name: n, alias: n, score: 1, conf: 0.96, x: 900 + i * 300, y: 900, unit: 100, theta: 0 }, 0), { shock: 99, hits: 2, confirmed: true });
+    sc2.settleShock(0, sh);
+    expect(counts(sc2).Opt).toBe(2);
+  });
+});
+
 describe('SpreadCounter: Härtetests', () => {
   const POOL = ['Duress', 'Shock', 'Fireball', 'Giant Growth', 'Llanowar Elves', 'Birds of Paradise', 'Swords to Plowshares', 'Path to Exile', 'Doom Blade', 'Murder', 'Cancel', 'Negate', 'Divination', 'Preordain', 'Consider', 'Mana Leak', 'Remand', 'Rampant Growth', 'Cultivate', 'Wrath of God', 'Day of Judgment', 'Raise the Alarm', 'Disenchant', 'Naturalize', 'Ancestral Recall', 'Time Walk', 'Mox Pearl', 'Black Lotus', 'Demonic Tutor', 'Vampiric Tutor'];
   const base = { ocrEvery: 6, latency: 6, flush: true };

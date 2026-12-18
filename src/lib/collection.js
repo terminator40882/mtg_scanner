@@ -9,6 +9,28 @@ export function toMoxfield(entries) {
     .join('\n');
 }
 
+// Commander-Modus: Wie oft darf eine Karte ins Deck? multi aus cards.json
+// (Name -> Höchstzahl, 0 = beliebig). Ohne Daten gelten die Standardländer.
+const BASIC = /^(snow-covered )?(plains|island|swamp|mountain|forest|wastes)$/i;
+export function deckLimitFor(multi = null) {
+  return (name) => {
+    if (multi && name in multi) return multi[name] || Infinity;
+    return BASIC.test(name) ? Infinity : 1;
+  };
+}
+
+// Live-Zählung kappen: zusammen mit dem schon festen Teil der Liste höchstens
+// limit(name). Liefert eine neue Map ohne Einträge, die nichts mehr beitragen.
+export function capCounts(map, limit, base = () => 0) {
+  if (!limit) return map;
+  const out = new Map();
+  for (const [n, c] of map) {
+    const v = Math.min(c, limit(n) - Math.max(0, base(n)));
+    if (v > 0) out.set(n, v);
+  }
+  return out;
+}
+
 export class Collection {
   constructor(storage = null, key = 'mtg-scanner.collection.v1') {
     this.storage = storage;
@@ -151,6 +173,11 @@ export class Collection {
     this.layer = new Map();
     this.layerAdded = {};
     this.save();
+  }
+
+  // Fester Teil (ohne Live-Ebene)
+  base(name) {
+    return this.counts.get(name)?.count || 0;
   }
 
   get(name) {

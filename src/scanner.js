@@ -3,6 +3,7 @@
 import { SpreadCounter } from './lib/spread.js';
 import { StackCounter } from './lib/stack.js';
 import { PerfController } from './perf.js';
+import { capCounts } from './lib/collection.js';
 
 const TRACK_W = 640;
 
@@ -48,6 +49,14 @@ export class Scanner {
   }
 
   // ---------- Worker ----------
+
+  // Commander-Modus: name -> Höchstzahl im Deck (sonst null)
+  get deckLimit() {
+    return this.spread.opts.deckLimit;
+  }
+  set deckLimit(fn) {
+    this.spread.opts.deckLimit = fn || null;
+  }
 
   async initWorkers({ base, version, backend, cardsUrl, onProgress }) {
     this.ocr = new Worker(new URL('./workers/ocr.worker.js', import.meta.url), { type: 'module' });
@@ -298,7 +307,7 @@ export class Scanner {
     if (!r.used) return;
     if (r.drift && this.debug) console.debug(`spread: ${r.drift === 'drift' ? 'Drift korrigiert' : 'Karte verschoben'} (#${m.id})`);
     if (r.relocalized && this.debug) console.debug(`spread: neu ausgerichtet (${this.spread.stats.merged} Phantome verschmolzen)`);
-    const added = this.collection.setLayer(this.spread.counts());
+    const added = this.collection.setLayer(capCounts(this.spread.counts(), this.deckLimit, (n) => this.collection.base(n)));
     for (const name of added) {
       this.ui.last(name);
       this.feedback(name, 'soft');
@@ -314,7 +323,11 @@ export class Scanner {
     const det = top && top.risky && !top.layout ? { ...top, weak: true } : top;
     const counted = this.stack.onFrame(m.t ?? performance.now(), det);
     if (this.debug) console.debug(`stack read t=${Math.round(m.t)} ${det ? det.name + ' h=' + Math.round(det.rect.h) + ' cx=' + Math.round(det.rect.cx) : '-'} -> ${counted || ''} [${this.stack.status.state}]`);
-    if (counted) {
+    if (counted && this.deckLimit && this.collection.get(counted) >= this.deckLimit(counted)) {
+      // Commander: Karte ist schon im Deck, ein zweites Exemplar gibt es nicht
+      this.ui.last(`${counted} (schon in der Liste)`);
+      this.feedback(counted, 'soft');
+    } else if (counted) {
       this.collection.add(counted, 1);
       this.ui.last(counted);
       this.overlay.showFlash(counted);
