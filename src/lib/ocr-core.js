@@ -94,8 +94,8 @@ export function dbPostprocess(prob, w, h, { thresh = 0.3, boxThresh = 0.6, uncli
 // Ausschnitt eines gedrehten Rechtecks (Koordinaten im Quellbild) auf Höhe 48
 // entzerren. src: {data: RGBA, width, height}. flip=true dreht um 180°.
 // Rückgabe: {data: Float32Array(3*48*W) CHW/BGR normalisiert, width: W}
-export function cropRect(src, rect, { flip = false, maxWidth = REC_BUCKETS[REC_BUCKETS.length - 1], padX = 0.0, padY = 0.0 } = {}) {
-  const ratio = rect.w / Math.max(rect.h, 1);
+export function cropRect(src, rect, { flip = false, maxWidth = REC_BUCKETS[REC_BUCKETS.length - 1], padX = 0.0, padY = 0.0, plane = null } = {}) {
+  const ratio = plane?.ratio ?? rect.w / Math.max(rect.h, 1);
   const outW = Math.max(16, Math.min(maxWidth, Math.round(REC_HEIGHT * ratio)));
   const H = REC_HEIGHT;
   const out = new Float32Array(3 * H * outW);
@@ -109,7 +109,7 @@ export function cropRect(src, rect, { flip = false, maxWidth = REC_BUCKETS[REC_B
   const ox = rect.cx - (ux * w) / 2 - (vx * h) / 2;
   const oy = rect.cy - (uy * w) / 2 - (vy * h) / 2;
   const { data, width: sw, height: sh } = src;
-  const plane = H * outW;
+  const channelSize = H * outW;
   const sx = w / outW, sy = h / H;
   for (let j = 0; j < H; j++) {
     const fv = (j + 0.5) * sy;
@@ -117,6 +117,11 @@ export function cropRect(src, rect, { flip = false, maxWidth = REC_BUCKETS[REC_B
       const fu = (i + 0.5) * sx;
       let x = ox + ux * fu + vx * fv - 0.5;
       let y = oy + uy * fu + vy * fv - 0.5;
+      if (plane) {
+        [x, y] = plane.project(x + 0.5, y + 0.5);
+        x -= 0.5;
+        y -= 0.5;
+      }
       if (x < 0) x = 0;
       if (y < 0) y = 0;
       if (x > sw - 1) x = sw - 1;
@@ -131,7 +136,7 @@ export function cropRect(src, rect, { flip = false, maxWidth = REC_BUCKETS[REC_B
           (data[p00 + c] * (1 - ax) + data[p10 + c] * ax) * (1 - ay) +
           (data[p01 + c] * (1 - ax) + data[p11 + c] * ax) * ay;
         // BGR: Kanal 0 = Blau
-        out[(2 - c) * plane + o] = v / 127.5 - 1;
+        out[(2 - c) * channelSize + o] = v / 127.5 - 1;
       }
     }
   }

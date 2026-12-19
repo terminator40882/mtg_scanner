@@ -7,7 +7,7 @@ Progressive Web App, die mit der Handykamera **Magic-the-Gathering-Karten am Nam
 | Modus | Für | So zählt die App |
 |---|---|---|
 | **Ausbreiten** | Karten liegen auf dem Tisch, du fährst mit der Kamera darüber | Jede Karte bekommt über die Kamerabewegung eine Position auf dem Tisch. Dieselbe Karte in vielen Bildern zählt einmal. Zwei gleiche Karten an verschiedenen Stellen zählen zweimal. Die Karten sollen dabei liegen bleiben: Tauchen schon gezählte Karten an einer anderen Stelle auf, hat sich die Kameraposition verschätzt. Die App richtet sich dann an ihnen neu aus, statt sie neu zu zählen. Grün markiert = gezählt, gelb = noch unsicher. |
-| **Stapel** | Karten einzeln vom Stapel nehmen | Die Karte im Rahmen wird nach zwei übereinstimmenden Lesungen gezählt (Ton + Vibration). Dieselbe Karte zählt erst nach einem Kartenwechsel erneut. Dafür rechnet die App die Bewegung des Handys heraus und erkennt, wenn die oberste Karte weggezogen wird, auch wenn darunter eine identische liegt. So zählen zwei gleiche Karten hintereinander als 2, und eine liegen bleibende Karte zählt auch beim Wackeln nicht doppelt. |
+| **Stapel** | Handy fest aufstellen, Stapel im Rahmen halten | Titel oben ausrichten. Nach Ton oder grünem Signal die oberste Karte vollständig zur Seite abziehen. Bei identischen Karten muss die Kamera das Abziehen über mehrere Bilder sehen. Bei unsicherem Titel die Karte ruhig halten. |
 
 **Commander-Deck** (Einstellungen ⚙): Jede Karte zählt höchstens einmal, außer Standardländern und Karten wie „Relentless Rats“, von denen ein Deck beliebig viele (bzw. „Seven Dwarves“: bis zu sieben) enthalten darf. Für Commander-Decks einschalten: Dann kann keine Karte doppelt in der Liste landen, auch wenn die Kamera sich verschätzt. Lesungen derselben Karte an verschiedenen Stellen zählen dann zusammen. Für Sammlungen und andere Formate ausgeschaltet lassen.
 
@@ -141,3 +141,44 @@ Der Workflow läuft zusätzlich jede Woche (auf dem Standard-Branch, also `main`
 - Im Stapel-Modus zählt eine Karte nicht doppelt, wenn sie nur geradegerückt wird, die Erkennung kurz eine andere Karte liest oder die eben weggezogene Karte noch im Bild ist. Verwackelte Bilder allein lösen keinen Kartenwechsel aus, ebenso wenig das Nachrutschen einer Karte, die schon beim Hinlegen gezählt wurde.
 - Die Liste lässt sich immer von Hand korrigieren.
 - Kartendaten von Scryfall. Magic: The Gathering ist eine Marke von Wizards of the Coast. Diese App steht in keiner Verbindung zu Wizards of the Coast, Scryfall oder Moxfield.
+
+
+### Stapelmodus prüfen
+
+Unter ⚙ ist „Stapel: Abziehen verfolgen (experimentell)“ standardmäßig aktiv.
+Ausschalten stellt die bisherige Stapellogik und OCR wieder her. Beim Umschalten
+beginnt die Erfassung der aktuellen Karte von vorn. Die Liste bleibt erhalten.
+Für den Vergleich am besten vor dem ersten Scan umschalten.
+
+Zwei stabile Lesungen reichen für klare Titel. Bei niedriger Sicherheit sind
+drei nötig. Liegt eine passende Kartenkontur vor, versucht die OCR bei Bedarf
+zusätzlich einen perspektivisch korrigierten Titelausschnitt. Der Bildvergleich
+prüft nur den Wechsel des Motivs. Er bestimmt keinen Kartennamen. Ein schneller
+Wechsel zwischen identischen Karten ohne sichtbare Bewegung kann fehlen.
+Bei schwacher Textur, Reflexionen oder einer Bewegung des ganzen Stapels
+kann die Zuordnung scheitern.
+
+Mit laufendem Vite-Server auf Port 5173, lokalem OpenCV aus
+`node scripts/copy-vendor.mjs`, Python Playwright und Chromium:
+
+```sh
+python tests/e2e/stack-motion.py 17
+python tests/e2e/stack-motion.py 737
+```
+
+Der Test vergleicht den alten Zähler, den neuen mit Bewegungsdaten allein
+und den neuen mit zusätzlichem Bildvergleich an denselben Bildern.
+Die Titel sind vorgegeben. Zeitangaben beziehen sich auf die Aufnahmezeit
+der bestätigenden Lesung bei 10 Bildern pro Sekunde. Die zwei schwierigen
+Fälle simulieren einen zeitweise fehlenden Titel und niedrige OCR-Sicherheit.
+
+Separater Zuschnittvergleich mit dem Originalvideo aus Release `videoupload`,
+FFmpeg, Python OpenCV, NumPy und Tesseract mit englischem Wörterbuch:
+
+```sh
+python tests/e2e/strip-benchmark.py VID20261206205821.mp4 15
+python tests/e2e/strip-benchmark.py VID20261206205821.mp4 70
+```
+
+Hier sind die Titellagen manuell markiert. Die beiden Ausschnitte aus derselben
+Aufnahme prüfen weder die automatische Konturerkennung noch die Deckliste.

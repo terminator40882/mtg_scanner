@@ -1,3 +1,4 @@
+import { titleCrop } from '../lib/card-plane.js';
 // OCR-Worker: PP-OCRv5 (Detektion + Erkennung) über ONNX Runtime Web.
 // Backend-Reihenfolge (automatisch): WebNN (NPU) → WebGPU FP16 → WebGPU → WASM (alle Kerne).
 import { detInput, detSize, dbPostprocess, cropRect, bucketFor, recBatch, ctcDecode, REC_HEIGHT } from '../lib/ocr-core.js';
@@ -287,6 +288,31 @@ async function processFrame(msg) {
     return matcher.match(r.text)?.accepted ? 'name' : 'other';
   };
   const m1 = reads1.map((r, k) => evalRead(r, k));
+  // Only retry an uncertain stack title. A disagreement between accepted
+  // names must not be resolved by selecting the higher OCR confidence.
+  const conflicts = new Set();
+  let retries = 0;
+  if (msg.quad) {
+    const retry = [];
+    cand.forEach((bi, k) => {
+      if (typeLines.has(k) || (m1[k]?.score >= 0.95 && reads1[k].conf >= 0.85)) return;
+      const plane = titleCrop(msg.quad, boxes[bi], regions[k]);
+      if (plane) retry.push({ k, crop: cropRect(regions[k].img, plane.rect, { plane }) });
+    });
+    retries = retry.length;
+    if (retry.length) {
+      const reads = await runRec(retry.map(r => r.crop));
+      retry.forEach(({ k }, i) => {
+        const match = evalRead(reads[i], k);
+        if (!match) return;
+        if (m1[k] && m1[k].name !== match.name) conflicts.add(k);
+        else if (!m1[k] || reads[i].conf > reads1[k].conf) {
+          m1[k] = match;
+          reads1[k] = reads[i];
+        }
+      });
+    }
+  }
   // Durchgang 2: um 180° gedreht, nur wo nötig (sicher gelesene Typzeilen nicht)
   const need = cand.map((_, k) => k).filter((k) => (!m1[k] || reads1[k].conf < 0.85) && !(typeLines.get(k)?.conf >= 0.85));
   const reads2 = need.length ? await runRec(need.map((k) => cropRect(regions[k].img, regions[k].local, { flip: true }))) : [];
@@ -295,7 +321,7 @@ async function processFrame(msg) {
   const items = [];
   const candKind = []; // k -> 'type' | 'name' | 'other' (für die Typzeilen-Stücke)
   cand.forEach((bi, k) => {
-    if (typeLines.has(k)) return;
+    if (typeLines.has(k) || conflicts.has(k)) return;
     let best = m1[k] ? { m: m1[k], r: reads1[k], flipped: false } : null;
     const j = need.indexOf(k);
     if (j >= 0) {
@@ -382,7 +408,7 @@ async function processFrame(msg) {
     debugLines: msg.debug ? boxes.map((b, i) => ({ cx: b.cx, cy: b.cy, w: b.w, h: b.h, angle: b.angle, kind: typeIdx.has(i) ? 'type' : null })) : null,
     debugReads: msg.debug ? cand.map((bi, k) => ({ i: bi, text: reads1[k]?.text, conf: reads1[k]?.conf, flipped: need.includes(k) ? reads2[need.indexOf(k)]?.text : undefined })) : null,
     candidates: cand.length,
-    timings: { prep: t1 - t0, det: t2 - t1, post: t3 - t2, rec: t4 - t3, total: performance.now() - t0, recCount: cand.length + need.length + extraReads },
+    timings: { prep: t1 - t0, det: t2 - t1, post: t3 - t2, rec: t4 - t3, total: performance.now() - t0, recCount: retries + cand.length + need.length + extraReads },
     detShape: [dw, dh],
   });
 }

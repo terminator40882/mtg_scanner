@@ -182,6 +182,17 @@ function track(msg) {
   const empty = !!msg.adaptive && cornerCount(gray, features, strict) < MIN_FEATURES;
   if (msg.reset) resetRef();
 
+  const flow = [];
+  const guide = msg.guide;
+  let art = null;
+  if (guide) {
+    art = new Uint8Array(256);
+    for (let i = 0; i < art.length; i++) {
+      const x = Math.floor(guide.x + guide.w * (0.12 + (i % 16) * 0.05));
+      const y = Math.floor(guide.y + guide.h * (0.16 + (i >> 4) * 0.022));
+      art[i] = gray.data[y * w + x];
+    }
+  }
   let H = null, inliers = 0, matches = 0;
   if (ref && desc.rows > 10 && ref.desc.rows > 10) {
     const knn = new cv.DMatchVectorVector();
@@ -193,6 +204,11 @@ function track(msg) {
         const a = m.get(0), b = m.get(1);
         if (a.distance < 0.75 * b.distance) {
           const p = ref.kp.get(a.queryIdx).pt, q = kp.get(a.trainIdx).pt;
+          if (guide && ref.id === prevId && flow.length < 640) {
+            const x = (p.x - guide.x) / guide.w, y = (p.y - guide.y) / guide.h;
+            if (x > 0 && x < 1 && y > 0 && y < 1)
+              flow.push(x, y, (q.x - p.x) / guide.w, (q.y - p.y) / guide.h);
+          }
           src.push(p.x, p.y);
           dst.push(q.x, q.y);
         }
@@ -251,7 +267,7 @@ function track(msg) {
   if (prevGray) prevGray.delete();
   prevGray = gray;
   prevId = id;
-  post({ type: 'track', id, ts: msg.ts, refId, reset, lost, lowTexture: strict, H, inliers, matches, sharpness: sharp, motion, residual, quads, width: w, height: h, features, threshold });
+  post({ type: 'track', id, ts: msg.ts, refId, reset, lost, lowTexture: strict, H, inliers, matches, sharpness: sharp, motion, residual, flow, art, quads, width: w, height: h, features, threshold });
 }
 
 self.onmessage = async (e) => {

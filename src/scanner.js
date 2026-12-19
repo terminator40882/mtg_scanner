@@ -1,6 +1,8 @@
 // Steuerung der Scan-Pipeline:
 // Kamera-Frame → Vision-Worker (Bewegung, Schärfe) + OCR-Worker (Titel) → Zähl-Logik → Liste
+import { selectCard } from './lib/card-plane.js';
 import { SpreadCounter } from './lib/spread.js';
+import { PhysicalStack } from './lib/physical-stack.js';
 import { StackCounter } from './lib/stack.js';
 import { PerfController } from './perf.js';
 import { capCounts } from './lib/collection.js';
@@ -93,11 +95,19 @@ export class Scanner {
 
   // ---------- Steuerung ----------
 
+  setPhysical(enabled) {
+    this.physical = enabled;
+    this.stack = enabled ? new PhysicalStack() : new StackCounter();
+    this.stackStart = this.frameSeq;
+    this.cardQuad = null;
+  }
+
   setMode(mode) {
     if (mode === this.mode) return;
     this.finishSpread();
+    this.discardThrough = this.frameSeq;
     this.mode = mode;
-    this.stack.reset();
+    this.setPhysical(this.physical);
     this.vision?.postMessage({ type: 'reset' });
   }
 
@@ -137,6 +147,9 @@ export class Scanner {
     else this.pauses.delete(reason);
     if (this.paused === was) return;
     if (this.paused) {
+      this.discardThrough = this.frameSeq;
+      this.cardQuad = null;
+      if (this.mode === 'stack' && this.physical) this.stack.interrupt();
       this.loopGen++;
       this.video.pause?.();
       this.lastDetections = { t: 0, list: [], debug: null };
@@ -190,9 +203,11 @@ export class Scanner {
     const tw = TRACK_W, th = Math.round((TRACK_W * vh) / vw);
     this.k = tw / vw; // Video-Pixel -> Tracking-Pixel
     this.visionBusy = true;
+    const g = this.mode === 'stack' && this.physical ? this.overlay.stackGuide() : null;
+    const guide = g && { x: g.x * this.k, y: g.y * this.k, w: g.w * this.k, h: g.h * this.k };
     const wantQuads = this.debug || id % 3 === 0;
     createImageBitmap(this.video, { resizeWidth: tw, resizeHeight: th, resizeQuality: 'low' })
-      .then((bitmap) => this.vision.postMessage({ type: 'track', id, ts: now, bitmap, quads: wantQuads, adaptive: this.mode === 'spread' }, [bitmap]))
+      .then((bitmap) => this.vision.postMessage({ type: 'track', id, ts: now, bitmap, guide, quads: wantQuads, adaptive: this.mode === 'spread' }, [bitmap]))
       .catch(() => (this.visionBusy = false));
 
     if (this.ocrReady && !this.ocrBusy && this.ocrAllowed()) {
@@ -204,7 +219,7 @@ export class Scanner {
       createImageBitmap(this.video)
         .then((bitmap) =>
           this.ocr.postMessage(
-            { type: 'frame', id, bitmap, roi, longSide: this.mode === 'stack' ? Math.min(this.perf.longSide, 960) : this.perf.longSide, maxCandidates: this.mode === 'stack' ? 12 : this.perf.maxCandidates, skip, debug: this.debug, t: now },
+            { type: 'frame', id, bitmap, roi, quad: guide && now - this.quadTime < 350 ? this.cardQuad : null, longSide: this.mode === 'stack' ? Math.min(this.perf.longSide, 960) : this.perf.longSide, maxCandidates: this.mode === 'stack' ? 12 : this.perf.maxCandidates, skip, debug: this.debug, t: now },
             [bitmap],
           ),
         )
@@ -243,7 +258,7 @@ export class Scanner {
     }
     if (m.type !== 'track') return;
     this.visionBusy = false;
-    if (this.paused) return; // Ergebnis aus der Zeit vor der Pause verwerfen
+    if (this.paused || m.id <= this.discardThrough) return; // Ergebnis aus der Zeit vor der Pause verwerfen
     this.perf.onTrack();
     this.sharpHist.push(m.sharpness);
     if (this.sharpHist.length > 30) this.sharpHist.shift();
@@ -266,7 +281,15 @@ export class Scanner {
       this.ui.hint(empty ? 'Hier fehlt Struktur – Kamera wieder über die Karten führen' : this.resets.length >= 2 ? 'Langsamer bewegen' : blurry ? 'Unscharf – ruhiger halten' : null);
       if (this.debug && (m.reset || m.lost || m.lowTexture)) console.debug(`spread track #${m.id} ${m.reset ? 'NEU' : m.lost ? 'leer' : m.H ? 'ok' : 'fehlt'} Punkte=${m.features} Schwelle=${m.threshold} Segmente=${this.spread.segmentCount}`);
     } else {
-      this.stack.onMotion(m.residual, m.ts, m.motion, this.blurry());
+      if (m.id <= this.stackStart) return;
+      if (this.physical) {
+        this.stack.onTrack(m);
+        if (m.motion >= 12) this.cardQuad = null;
+        else if (this.quads.length) {
+          this.cardQuad = selectCard(this.quads, this.overlay.stackGuide());
+          this.quadTime = m.ts;
+        }
+      } else this.stack.onMotion(m.residual, m.ts, m.motion, this.blurry());
       if (this.debug) console.debug(`stack motion t=${Math.round(m.ts)} res=${(m.residual ?? -1).toFixed(1)} raw=${m.motion.toFixed(1)} H=${!!m.H}`);
       this.ui.hint(null);
     }
@@ -281,7 +304,7 @@ export class Scanner {
     }
     if (m.type !== 'result') return;
     this.ocrBusy = false;
-    if (this.paused) return; // nichts zählen, solange ein Menü offen ist
+    if (this.paused || m.id <= this.discardThrough) return; // nichts zählen, solange ein Menü offen ist
     this.perf.onOcr(m.timings);
     this.lastDetections = { t: performance.now(), list: m.detections, debug: m.debugLines };
     if (this.mode === 'spread') this.handleSpread(m);
@@ -319,7 +342,9 @@ export class Scanner {
     // Titel der obersten Karte: größte Schrift, horizontal im Bereich des Rahmens
     const cand = m.detections.filter((d) => d.rect.cx > g.x - g.w * 0.25 && d.rect.cx < g.x + g.w * 1.25);
     cand.sort((a, b) => b.rect.h - a.rect.h);
-    const top = cand[0] || null;
+    if (m.id <= this.stackStart) return;
+    const top = this.physical ? cand.find(d => d.rect.cy > g.y - g.h * 0.15 &&
+      d.rect.cy < g.y + g.h * 0.32 && !clippedAtEdge(d.rect, this.video.videoWidth, this.video.videoHeight)) : cand[0];
     const det = top && top.risky && !top.layout ? { ...top, weak: true } : top;
     const counted = this.stack.onFrame(m.t ?? performance.now(), det);
     if (this.debug) console.debug(`stack read t=${Math.round(m.t)} ${det ? det.name + ' h=' + Math.round(det.rect.h) + ' cx=' + Math.round(det.rect.cx) : '-'} -> ${counted || ''} [${this.stack.status.state}]`);

@@ -157,6 +157,7 @@ const scanner = new Scanner({
   },
 });
 scanner.debug = settings.debug;
+scanner.setPhysical(settings.physical !== false);
 
 function updateCounter() {
   const t = collection.total, d = collection.distinct;
@@ -278,6 +279,12 @@ $('btn-settings').addEventListener('click', () => {
 dlg.addEventListener('close', () => pauseScanning('settings', false));
 $('set-resolution').value = settings.resolution;
 $('set-backend').value = settings.backend;
+$('set-physical').checked = scanner.physical;
+$('set-physical').addEventListener('change', (e) => {
+  settings.physical = e.target.checked;
+  saveSettings();
+  scanner.setPhysical(settings.physical);
+});
 $('set-sound').checked = settings.sound;
 $('set-vibrate').checked = settings.vibrate;
 $('set-debug').checked = settings.debug;
